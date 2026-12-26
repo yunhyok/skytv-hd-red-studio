@@ -1,16 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "skytv-hd-red-studio"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Windows 11 64-bit Digital TV Receiver, DVR, PSIP EPG, Multi-Audio & KS X 5005-1 Korean Closed Caption Studio for SKYTV HD RED"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 authors = [{ name = "yunhyok" }]
 dependencies = [
-    "PySide6>=6.7",
+    # Only QtCore/QtGui/QtWidgets/QtNetwork are used; they are all in the Essentials wheel.
+    "PySide6-Essentials>=6.7",
     "python-mpv>=1.0.7",
-    "Pillow>=10.0",
 ]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+build = ["pyinstaller>=6.10", "Pillow>=10.0"]
 
 [project.scripts]
 skytv-studio = "skytv.__main__:main"
+
+[tool.setuptools.dynamic]
+# Single source of truth: src/skytv/__init__.py (the installer gets it with /DMyAppVersion)
+version = { attr = "skytv.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+skytv = ["bin/*.exe"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

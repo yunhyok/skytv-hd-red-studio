@@ -25,3 +25,8 @@ timeshift/
 *.ts
 *.mp4
 *.mkv
+!tests/data/*.ts
+
+# Test / tooling caches
+.ruff_cache/
+*.egg-info/

@@ -5,6 +5,7 @@ and real-time SRT / SMI subtitle sidecar writer.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
 from typing import Callable, Dict, List, Optional, Tuple
 
 
@@ -69,44 +70,52 @@ class SubtitleRecorder:
     """Collects timestamped captions during recording and writes .srt / .smi files."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.entries: List[Tuple[float, float, str]] = []
         self._active_text: str = ""
         self._active_start: float = 0.0
         self._t0: Optional[float] = None
 
     def start(self, now: float) -> None:
-        self.entries.clear()
-        self._active_text = ""
-        self._active_start = 0.0
-        self._t0 = now
+        with self._lock:
+            self.entries = []
+            self._active_text = ""
+            self._active_start = 0.0
+            self._t0 = now
 
     def push(self, now: float, text: str) -> None:
-        if self._t0 is None:
-            return
-        rel = max(0.0, now - self._t0)
-        clean = text.strip()
-        if clean == self._active_text:
-            return
-        if self._active_text and rel > self._active_start + 0.05:
-            self.entries.append((self._active_start, rel, self._active_text))
-        self._active_text = clean
-        self._active_start = rel
+        with self._lock:
+            if self._t0 is None:
+                return
+            rel = max(0.0, now - self._t0)
+            clean = text.strip()
+            if clean == self._active_text:
+                return
+            if self._active_text and rel > self._active_start + 0.05:
+                self.entries.append((self._active_start, rel, self._active_text))
+            self._active_text = clean
+            self._active_start = rel
 
     def finish(self, now: float, base_path_no_ext: str, write_smi: bool = True) -> List[str]:
-        if self._t0 is None:
+        with self._lock:
+            if self._t0 is None:
+                return []
+            rel = max(0.0, now - self._t0)
+            if self._active_text and rel > self._active_start + 0.05:
+                self.entries.append((self._active_start, rel, self._active_text))
+            self._active_text = ""
+            self._t0 = None
+            entries = list(self.entries)
+            self.entries = []
+        if not entries:
             return []
-        rel = max(0.0, now - self._t0)
-        if self._active_text and rel > self._active_start + 0.05:
-            self.entries.append((self._active_start, rel, self._active_text))
-        self._active_text = ""
-        self._t0 = None
-        if not self.entries:
-            return []
+        return self._write_files(entries, base_path_no_ext, write_smi)
 
+    def _write_files(self, entries: List[Tuple[float, float, str]], base_path_no_ext: str, write_smi: bool) -> List[str]:
         written = []
         srt_path = base_path_no_ext + ".srt"
         with open(srt_path, "w", encoding="utf-8-sig") as f:
-            for idx, (st, et, txt) in enumerate(self.entries, 1):
+            for idx, (st, et, txt) in enumerate(entries, 1):
                 f.write(f"{idx}\n{self._fmt_srt(st)} --> {self._fmt_srt(et)}\n{txt}\n\n")
         written.append(srt_path)
 
@@ -121,7 +130,7 @@ class SubtitleRecorder:
                     ".KRCC { Name:한국어; lang:ko-KR; SAMIType:CC; }\n-->\n"
                     "</STYLE>\n</HEAD>\n<BODY>\n"
                 )
-                for st, et, txt in self.entries:
+                for st, et, txt in entries:
                     html_txt = txt.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<BR>")
                     f.write(f"<SYNC Start={int(st * 1000)}><P Class=KRCC>{html_txt}\n")
                     f.write(f"<SYNC Start={int(et * 1000)}><P Class=KRCC>&nbsp;\n")
@@ -144,6 +153,9 @@ class KoreanCaptionDecoder:
     reorders MPEG-2 pictures into GOP display order, and decodes KS X 5005-1 CEA-708 Hangul.
     """
 
+    PARSE_STEP = 32768          # look for complete pictures every 32 KB of new video ES
+    MAX_ES_BUFFER = 4 * 1024 * 1024  # hard cap for one undelimited stretch of ES data
+
     G2_MAP = {
         0x20: " ", 0x21: "\u00a0", 0x25: "…", 0x2A: "Š", 0x2C: "Œ",
         0x30: "█", 0x31: "‘", 0x32: "’", 0x33: "“", 0x34: "”", 0x35: "•",
@@ -155,7 +167,10 @@ class KoreanCaptionDecoder:
         self.on_caption = on_caption
         self.target_service: int = 1
         self.available_services: set[int] = set()
+        # reset() arrives from the UI thread while the stream thread is feeding packets.
+        self._lock = threading.RLock()
         self._es_buf = bytearray()
+        self._next_parse_at: int = self.PARSE_STEP
         self._held_ref_cc: Optional[Tuple[int, bytes]] = None
         self._dtvcc_pkt = bytearray()
         self._dtvcc_expected = 0
@@ -165,17 +180,31 @@ class KoreanCaptionDecoder:
         self._eia608_line = bytearray()
 
     def reset(self) -> None:
-        self._es_buf.clear()
-        self._held_ref_cc = None
-        self._dtvcc_pkt.clear()
-        self._dtvcc_expected = 0
-        self._windows.clear()
-        self._cur_win.clear()
-        self._last_emitted = ""
-        self._eia608_line.clear()
-        self.available_services.clear()
+        with self._lock:
+            self._es_buf.clear()
+            self._next_parse_at = self.PARSE_STEP
+            self._held_ref_cc = None
+            self._dtvcc_pkt.clear()
+            self._dtvcc_expected = 0
+            self._windows.clear()
+            self._cur_win.clear()
+            self._last_emitted = ""
+            self._eia608_line.clear()
+            self.available_services.clear()
+
+    def feed_ts_chunk(self, chunk: bytes, video_pid: int) -> None:
+        """Feed every packet of `video_pid` found in an aligned 188-byte TS chunk."""
+        mv = memoryview(chunk)
+        with self._lock:
+            for i in range(0, len(mv) - 187, 188):
+                if mv[i] == 0x47 and (((mv[i + 1] & 0x1F) << 8) | mv[i + 2]) == video_pid:
+                    self._feed_ts_packet_locked(bytes(mv[i : i + 188]))
 
     def feed_ts_packet(self, pkt: bytes) -> None:
+        with self._lock:
+            self._feed_ts_packet_locked(pkt)
+
+    def _feed_ts_packet_locked(self, pkt: bytes) -> None:
         if len(pkt) < 188 or pkt[0] != 0x47:
             return
         afc = (pkt[3] >> 4) & 3
@@ -192,11 +221,16 @@ class KoreanCaptionDecoder:
             if pes_hdr_len < len(pay):
                 pay = pay[pes_hdr_len:]
         self._es_buf.extend(pay)
-        if len(self._es_buf) > 65536:
+        if len(self._es_buf) >= self._next_parse_at:
             self._parse_es_buffer()
+            # Parse again only after another PARSE_STEP of data: a large picture is then scanned
+            # a handful of times instead of once per TS packet.
+            self._next_parse_at = len(self._es_buf) + self.PARSE_STEP
 
     def flush_es(self) -> None:
-        self._parse_es_buffer(force=True)
+        with self._lock:
+            self._parse_es_buffer(force=True)
+            self._next_parse_at = len(self._es_buf) + self.PARSE_STEP
 
     def _parse_es_buffer(self, force: bool = False) -> None:
         buf = self._es_buf
@@ -239,8 +273,10 @@ class KoreanCaptionDecoder:
                             self._process_ga94_triplets(self._held_ref_cc[1])
                         self._held_ref_cc = (tr, triplets) if triplets else None
             del buf[:end_consume]
-        elif len(buf) > 262144 or force:
-            # Fallback for H.264 SEI (no 00 00 01 00 MPEG-2 picture headers)
+        elif (not pic_positions and len(buf) > 262144) or len(buf) > self.MAX_ES_BUFFER or force:
+            # Fallback for H.264 SEI (no 00 00 01 00 MPEG-2 picture headers).
+            # A single open MPEG-2 picture larger than 256 KB (HD I-frames often are) is NOT
+            # handled here: it stays buffered until the next picture header completes it.
             triplets = self._extract_ga94_from_slice(buf)
             if triplets:
                 self._process_ga94_triplets(triplets)

@@ -1,8 +1,15 @@
-"""Compile native/skytv_bda.cpp into src/skytv/bin/skytv_bda.exe using local MSVC + Windows SDK."""
+"""
+Compile native/skytv_bda.cpp into src/skytv/bin/skytv_bda.exe using local MSVC + Windows SDK.
+
+    python scripts/build_native.py [--out <path\\skytv_bda.exe>]
+
+--out builds somewhere else (CI uses it to check that the source still compiles without
+replacing the committed binary).
+"""
+import argparse
 import glob
 import os
 import subprocess
-import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_CPP = os.path.join(ROOT, "native", "skytv_bda.cpp")
@@ -54,8 +61,9 @@ def find_toolchain():
     return cl_exe, msvc_inc, msvc_lib, sdk_root, sdk_ver
 
 
-def build() -> str:
-    os.makedirs(OUT_DIR, exist_ok=True)
+def build(out_exe: str = OUT_EXE) -> str:
+    out_exe = os.path.abspath(out_exe)
+    os.makedirs(os.path.dirname(out_exe), exist_ok=True)
     build_tmp = os.path.join(ROOT, "native", "build")
     os.makedirs(build_tmp, exist_ok=True)
 
@@ -79,13 +87,15 @@ def build() -> str:
         cl_exe, "/nologo", "/O2", "/MD", "/EHsc", "/utf-8",
         SRC_CPP,
         f"/Fo:{obj_path}",
-        f"/Fe:{OUT_EXE}",
+        f"/Fe:{out_exe}",
     ]
     print("Building:", " ".join(cmd))
     subprocess.run(cmd, env=env, check=True)
-    print(f"Built {OUT_EXE} ({os.path.getsize(OUT_EXE)} bytes)")
-    return OUT_EXE
+    print(f"Built {out_exe} ({os.path.getsize(out_exe)} bytes)")
+    return out_exe
 
 
 if __name__ == "__main__":
-    build()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default=OUT_EXE, help="output exe path (default: src/skytv/bin/skytv_bda.exe)")
+    build(ap.parse_args().out)

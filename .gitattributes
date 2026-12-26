@@ -1,0 +1,25 @@
+# Keep the repository line-ending stable regardless of each machine's core.autocrlf.
+* text=auto
+
+# The driver package is covered by a WHQL catalog signature (skytvhdred.cat lists the
+# hash of every file, including the INF with CRLF line endings). Never normalize it.
+driver/win11_x64/** -text
+
+# Windows scripts must be checked out with CRLF everywhere.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.iss text eol=crlf
+
+*.py  text eol=lf
+*.yml text eol=lf
+*.md  text eol=lf
+
+*.exe binary
+*.dll binary
+*.ico binary
+*.png binary
+*.cat binary
+*.sys binary
+*.rom binary
+*.ts  binary

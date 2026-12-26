@@ -8,7 +8,8 @@
 
 ## 주요 기능
 
-1. **Windows 11 64-bit 호환 드라이버 보존 & 선택 설치 (`v6.0.103.2` WHQL)**
+1. **Windows 11 64-bit 호환 드라이버 보존 & 선택 설치 (`v6.0.103.2`, 제조사 서명)**
+   - 드라이버 카탈로그의 서명자는 Microsoft WHQL 게시자가 아니라 **SKYDigital Inc.(2010년 교차 서명)**입니다. 설치할 때 Windows 보안 창에서 게시자를 확인하고 [설치]를 눌러야 하며, 메모리 무결성(HVCI) 등 Windows의 드라이버 정책에 따라 로드가 차단될 수 있습니다.
    - Windows 11에서 폐기된 구형 32비트 InstallShield / `DIFxAPI` 설치기 대신 `pnputil` 기반 네이티브 설치·복구·백업 및 **코어 격리(메모리 무결성, HVCI) 호환성 자동 진단** 제공
    - **스마트 선택 설치 인스톨러(`Setup.exe`)**: PC에 이미 `skytvhdred.sys` 드라이버가 설치되어 있으면 이를 자동 감지하여 **드라이버 설치 체크를 기본 해제(애플리케이션만 단독 설치)**하고, 미설치 PC에서만 드라이버 설치를 기본 활성화
 2. **네이티브 C++ x64 BDA 튜너 & 무손실 MPEG-2 TS 엔진 (`skytv_bda.exe`)**
@@ -52,19 +53,39 @@
 ## 개발 환경에서 직접 실행 및 빌드
 
 ```powershell
-# 1. 가상환경 구성 및 의존성 설치
+# 1. 가상환경 구성 및 의존성 설치 (CI와 같은 버전)
 uv venv .venv
-uv pip install --python .venv\Scripts\python.exe PySide6 python-mpv Pillow pyinstaller
+uv pip install --python .venv\Scripts\python.exe -r requirements-build.txt
 
-# 2. libmpv 다운로드 및 네이티브 C++ x64 BDA 엔진 빌드
+# 2. libmpv 다운로드 (GitHub이 공개한 SHA-256으로 검증, 출처는 vendor\mpv\libmpv-source.json에 기록)
 .venv\Scripts\python.exe scripts\fetch_libmpv.py
-.venv\Scripts\python.exe scripts\build_native.py
-.venv\Scripts\python.exe scripts\generate_icon.py
 
 # 3. 실행
 .venv\Scripts\python.exe run_skytv.py
 
-# 4. PyInstaller 실행 파일 및 Inno Setup 6 인스톨러 빌드
+# 4. 테스트 (TV 카드 불필요: 합성 방송 스트림과 가상 튜너 엔진 사용)
+.venv\Scripts\python.exe -m pytest
+
+# 5. PyInstaller 실행 파일 및 Inno Setup 6 인스톨러 빌드
 .venv\Scripts\pyinstaller.exe --noconfirm skytv.spec
 iscc installer\skytv.iss
 ```
+
+- 네이티브 BDA 엔진(`src\skytv\bin\skytv_bda.exe`)은 저장소에 포함되어 있습니다. 소스(`native\skytv_bda.cpp`)를 고쳤을 때만 `scripts\build_native.py`로 다시 빌드합니다(MSVC + Windows SDK 필요).
+- 아이콘을 다시 만들 때만 `Pillow`가 필요합니다(`scripts\generate_icon.py`).
+- 실제 카드가 장착된 PC에서의 수신 검증은 `set SKYTV_LIVE_TEST=1` 후 `pytest tests\test_live_hardware.py -s`로 실행합니다.
+- 설치된 프로그램 점검: `SkyTvHdRedStudio.exe --selftest 결과.json [--media 샘플.ts]` (사용자 데이터는 건드리지 않습니다).
+
+## 버전과 릴리즈
+
+- 버전은 `src\skytv\__init__.py`의 `__version__` 한 곳에서 관리합니다(설치 프로그램에는 빌드 때 전달).
+- 모든 push/PR에서 `.github\workflows\ci.yml`이 Windows에서 테스트, 빌드, 설치 파일 생성, 실제 설치·제거 검사(모든 사용자용 + 현재 사용자용)를 수행합니다.
+- 릴리즈는 `main`에서 **Actions → Release → Run workflow → publish 체크**로 만듭니다. 태그 `v<버전>`과 릴리즈가 생성되고, 본문은 `docs\release-notes\v<버전>.md`에 SHA-256 체크섬을 덧붙여 사용합니다.
+
+## 저장 위치
+
+| 내용 | 위치 |
+| --- | --- |
+| 설정·채널·예약 (`settings.json`, `channels.json`, `schedules.json`), 오류 기록 `error.log` | `%LOCALAPPDATA%\SkyTvHdRedStudio` |
+| 녹화 파일 | `동영상\SKYTV HD RED` (환경설정에서 변경) |
+| 타임시프트 임시 파일 | `%LOCALAPPDATA%\SkyTvHdRedStudio\Timeshift` (실시간 복귀·종료 시 삭제) |

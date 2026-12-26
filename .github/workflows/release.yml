@@ -1,0 +1,81 @@
+# Builds the installer from main and, when "publish" is ticked, creates the tag and the GitHub
+# release (v<version> from src/skytv/__init__.py, notes from docs/release-notes/v<version>.md).
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create the tag and publish the GitHub release (otherwise build and test only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Releases are cut from main only
+        if: ${{ github.ref != 'refs/heads/main' }}
+        run: |
+          echo "::error title=Release::run this workflow on main (got $GITHUB_REF)"
+          exit 1
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: installer
+          path: artifact
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          notes="docs/release-notes/${tag}.md"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            echo "::error title=Release::${tag} already exists. Raise __version__ in src/skytv/__init__.py first."
+            exit 1
+          fi
+          if [ ! -f "$notes" ]; then
+            echo "::error title=Release::${notes} is missing"
+            exit 1
+          fi
+          exe="$(find artifact -name "SkyTvHdRedStudio_Setup_${tag}_win64.exe" | head -n 1)"
+          sum="${exe}.sha256"
+          test -f "$exe" && test -f "$sum"
+          name="$(basename "$exe")"
+          hash="$(sha256sum "$exe" | cut -d' ' -f1)"
+          grep -qi "^${hash}  ${name}" "$sum" || { echo "::error title=Release::checksum file does not match the installer"; exit 1; }
+          info="$(find artifact -name libmpv-source.json | head -n 1)"
+          {
+            cat "$notes"
+            printf '\n### SHA-256 체크섬\n```\n%s  %s\n```\n' "$hash" "$name"
+            if [ -n "$info" ]; then
+              printf '\n빌드 정보: 커밋 `%s`, libmpv `%s` (%s)\n' "$GITHUB_SHA" "$(jq -r .tag "$info")" "$(jq -r .asset "$info")"
+            fi
+          } > release-notes.md
+          gh release create "$tag" "$exe" "$sum" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "SKYTV HD RED Studio ${tag} (Windows 11 x64)" \
+            --notes-file release-notes.md
+          echo "::notice title=Release::published ${tag} at ${GITHUB_SHA} with ${name} (sha256 ${hash})"

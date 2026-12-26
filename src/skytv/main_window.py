@@ -62,7 +62,7 @@ from .dialogs import (
     SettingsDialog,
 )
 from .engine import BroadcastEngine, sanitize_filename
-from .psip import EpgEvent, VirtualChannel, import_potplayer_channels
+from .psip import EpgEvent, VirtualChannel
 from .scheduler import RecordingSchedule, ScheduleController
 from .storage import StorageManager, get_app_root
 from .theme import apply_dark_titlebar, get_app_icon
@@ -221,8 +221,9 @@ class MainWindow(QMainWindow):
     sig_signal = Signal(dict)
     sig_error = Signal(str)
     sig_sched_start = Signal(object)
-    sig_sched_stop = Signal(object)
+    sig_sched_stop = Signal(object, bool)
     sig_sleep_due = Signal()
+    sig_rec_finished = Signal(object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -238,6 +239,11 @@ class MainWindow(QMainWindow):
         self._seek_dragging = False
         self._pending_osd_idx: Optional[int] = None
         self._quitting = False
+        self._cleaned_up = False
+        self._sched_rec_path = ""          # file started by the running scheduled job
+        self._pending_power_action = ""    # post action waiting for a remux to finish
+        self._power_wait_ticks = 0
+        self._timeshift_full_notified = False
 
         # Signals from background threads
         self.sig_caption.connect(self._on_caption_ui)
@@ -248,6 +254,7 @@ class MainWindow(QMainWindow):
         self.sig_sched_start.connect(self._on_schedule_start_ui)
         self.sig_sched_stop.connect(self._on_schedule_stop_ui)
         self.sig_sleep_due.connect(self._on_sleep_timer_due_ui)
+        self.sig_rec_finished.connect(self._on_recording_finished_ui)
 
         self.engine = BroadcastEngine(
             storage=self.storage,
@@ -256,11 +263,12 @@ class MainWindow(QMainWindow):
             on_epg_updated=lambda sid: self.sig_epg.emit(sid),
             on_signal_updated=lambda d: self.sig_signal.emit(d),
             on_error=lambda err: self.sig_error.emit(err),
+            on_recording_finished=lambda info: self.sig_rec_finished.emit(info),
         )
         self.scheduler = ScheduleController(
             storage=self.storage,
             on_start_job=lambda j: self.sig_sched_start.emit(j),
-            on_stop_job=lambda j: self.sig_sched_stop.emit(j),
+            on_stop_job=lambda j, cancelled: self.sig_sched_stop.emit(j, cancelled),
             on_sleep_timer_due=lambda: self.sig_sleep_due.emit(),
         )
 
@@ -282,7 +290,14 @@ class MainWindow(QMainWindow):
         self.refresh_schedule_table()
         self.refresh_recordings_table()
 
+        # Windows log-off/shutdown ends the app without closeEvent(): finalize recordings there too.
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._final_cleanup)
+
         QTimer.singleShot(350, self._auto_tune_startup)
+        if self.storage.load_warnings:
+            QTimer.singleShot(600, self._show_load_warnings)
 
     # --- UI Layout ---
     def _build_ui(self) -> None:
@@ -588,7 +603,7 @@ class MainWindow(QMainWindow):
         self.tbl_recs.cellDoubleClicked.connect(lambda r, c: self._play_selected_recording())
         btn_play.clicked.connect(self._play_selected_recording)
         btn_open_ext.clicked.connect(self._open_external_video_file)
-        btn_folder.clicked.connect(lambda: os.startfile(self.storage.settings.recording_dir))
+        btn_folder.clicked.connect(self._open_recording_folder)
         btn_refresh.clicked.connect(self.refresh_recordings_table)
 
         self.side_tabs.addTab(tab, "녹화 파일")
@@ -598,11 +613,9 @@ class MainWindow(QMainWindow):
         import mpv
 
         s = self.storage.settings
-        self.mpv = mpv.MPV(
+        opts = dict(
             wid=str(int(self.video_view.winId())),
-            vo="gpu",
-            gpu_api="d3d11",
-            hwdec="d3d11va",
+            vo=os.environ.get("SKYTV_MPV_VO") or "gpu",  # override: headless tests use "null"
             deinterlace="yes" if s.deinterlace else "no",
             keep_open="yes",
             cache="yes",
@@ -612,11 +625,17 @@ class MainWindow(QMainWindow):
             volume=s.volume,
             mute=s.muted,
             sub_visibility=False,  # Our custom Korean KS X 5005-1 CEA-708 OSD renders Hangul cleanly
+            sub_auto="exact",      # a recording's same-named .srt/.smi sidecar loads by itself
             input_default_bindings=False,
             input_vo_keyboard=False,
         )
+        if sys.platform == "win32":
+            opts.update(gpu_api="d3d11", hwdec="d3d11va")
+        if os.environ.get("SKYTV_MPV_AO"):
+            opts["ao"] = os.environ["SKYTV_MPV_AO"]
+        self.mpv = mpv.MPV(**opts)
         self._apply_aspect_ratio_to_mpv()
-        self._apply_audio_channel_mode()
+        self._apply_audio_channel_mode(save=False)
 
     def _init_shortcuts(self) -> None:
         QShortcut(QKeySequence(Qt.Key_Up), self, activated=lambda: self._quick_surf_step(-1))
@@ -659,6 +678,11 @@ class MainWindow(QMainWindow):
     def _quit_app(self) -> None:
         self._quitting = True
         self.close()
+        # When the window is hidden in the tray, closing it is not a "last window closed"
+        # event, so the process would stay alive without any UI. Quit explicitly.
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     # --- Geometry & Window Events ---
     def showEvent(self, event) -> None:
@@ -694,7 +718,8 @@ class MainWindow(QMainWindow):
             self.osd.show()
 
     def closeEvent(self, event) -> None:
-        has_active_sched = any(s.enabled for s in self.scheduler.schedules)
+        # Only schedules that can still run keep the app in the tray (expired ones do not).
+        has_active_sched = self.scheduler.has_pending()
         if (
             not self._quitting
             and self.storage.settings.minimize_to_tray
@@ -711,17 +736,39 @@ class MainWindow(QMainWindow):
             )
             return
 
+        self._final_cleanup()
+        super().closeEvent(event)
+
+    def _final_cleanup(self) -> None:
+        """Idempotent shutdown used by closeEvent and by QApplication.aboutToQuit (session end)."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
         self._ui_timer.stop()
         if hasattr(self, "osd"):
             self.osd.close()
         self.scheduler.shutdown()
-        self.engine.shutdown()
+        self.engine.stop_daemon()  # finalizes a running recording and its subtitle files
         try:
             self.mpv.terminate()
         except Exception:
             pass
+        self.engine.shutdown()     # after mpv released the timeshift file so it can be deleted
         self.tray.hide()
-        super().closeEvent(event)
+
+    def _show_load_warnings(self) -> None:
+        msgs = list(self.storage.load_warnings)
+        self.storage.load_warnings.clear()
+        if msgs:
+            QMessageBox.warning(self, "저장 데이터 확인", "\n".join(msgs))
+
+    def _open_recording_folder(self) -> None:
+        path = self.storage.settings.recording_dir
+        try:
+            os.makedirs(path, exist_ok=True)
+            os.startfile(path)
+        except (OSError, AttributeError) as exc:
+            QMessageBox.warning(self, "폴더 열기 실패", f"{path}\n{exc}")
 
     # --- Channel Tuning & Playback ---
     def _visible_channels(self) -> List[VirtualChannel]:
@@ -740,6 +787,8 @@ class MainWindow(QMainWindow):
 
     def _auto_tune_startup(self) -> None:
         self._sync_osd_geometry()
+        if self._cleaned_up or self.engine.current_channel is not None:
+            return
         if not self.storage.channels:
             self.lbl_st_mode.setText("등록된 채널 없음 — 우측 [채널] 탭에서 '자동 검색'을 실행하십시오.")
             return
@@ -747,16 +796,34 @@ class MainWindow(QMainWindow):
         target = next((c for c in self.storage.channels if c.key == last_key), self.storage.channels[0])
         self.tune_to_channel(target)
 
-    def tune_to_channel(self, ch: VirtualChannel, stealth: bool = False) -> None:
+    def tune_to_channel(self, ch: VirtualChannel, stealth: bool = False) -> bool:
+        """Switch to a live channel. Returns False when refused (recording) or the tuner failed."""
+        cur = self.engine.current_channel
+        if self.engine.is_recording and cur is not None and cur.key != ch.key:
+            # One tuner: changing the channel would silently put another programme into the
+            # file being recorded.
+            self.osd.show_banner("녹화 중에는 채널을 바꿀 수 없습니다", "녹화를 먼저 중지하십시오 (R)", ms=3000)
+            return False
         self.file_playback_mode = False
         self.playing_file_path = ""
         self.seek_panel.setVisible(False)
+        self.btn_timeshift.setText("⏪ 타임시프트")
+        self._timeshift_full_notified = False
         self.osd.set_caption("")
+        if self.engine.timeshift_active:
+            # tune_channel() ends the timeshift; delete its buffer once the player has let go of it
+            QTimer.singleShot(1500, self.engine.cleanup_timeshift_file)
 
         url = self.engine.tune_channel(ch)
         if not url:
-            return
+            return False  # the engine has already reported the cause (status bar + banner)
         self._refresh_audio_combo(ch)
+        try:
+            # mpv keeps the last manual choice across files; every channel starts on its main audio.
+            self.mpv.aid = "auto"
+            self.mpv.sub_visibility = False
+        except Exception:
+            pass
         if stealth:
             self.mpv.command("stop")
             self.lbl_st_mode.setText(f"[스텔스 대기] {ch.channel_number_str} {ch.name}")
@@ -771,6 +838,7 @@ class MainWindow(QMainWindow):
         self.osd.show_banner(f"{ch.channel_number_str}  {ch.name}", sub_txt)
         self._highlight_active_channel_row(ch)
         self.refresh_epg_table(ch)
+        return True
 
     def _step_channel(self, delta: int) -> None:
         chs = self._visible_channels()
@@ -814,6 +882,7 @@ class MainWindow(QMainWindow):
                 self.cmb_audio_track.addItem(tr.display_name, idx)
         else:
             self.cmb_audio_track.addItem("주음성 (기본)", 1)
+        self.cmb_audio_track.setCurrentIndex(0)
         self.cmb_audio_track.blockSignals(False)
 
     def _on_audio_track_selected(self, combo_idx: int) -> None:
@@ -837,19 +906,24 @@ class MainWindow(QMainWindow):
             self.cmb_dual_mono.setCurrentIndex(nxt_dm)
             self._apply_audio_channel_mode()
 
-    def _apply_audio_channel_mode(self) -> None:
-        mode = self.cmb_dual_mono.currentData()
-        self.storage.settings.audio_channel_mode = mode
-        self.storage.save_settings()
+    # libavfilter graphs must be wrapped as lavfi=[...]; the bare "pan=stereo|c0=c0|c1=c0" form is
+    # rejected by libmpv (its option parser reads it as filter "pan" with a parameter "stereo|c0").
+    DUAL_MONO_FILTERS = {
+        "left": "lavfi=[pan=stereo|c0=c0|c1=c0]",
+        "right": "lavfi=[pan=stereo|c0=c1|c1=c1]",
+        "stereo": "",
+    }
+
+    def _apply_audio_channel_mode(self, _index: int = 0, save: bool = True) -> None:
+        mode = self.cmb_dual_mono.currentData() or "stereo"
+        if save:
+            self.storage.settings.audio_channel_mode = mode
+            self.storage.save_settings()
         try:
-            if mode == "left":
-                self.mpv.af = "pan=stereo|c0=c0|c1=c0"
-            elif mode == "right":
-                self.mpv.af = "pan=stereo|c0=c1|c1=c1"
-            else:
-                self.mpv.af = ""
-        except Exception:
-            pass
+            self.mpv.af = self.DUAL_MONO_FILTERS.get(mode, "")
+        except Exception as exc:
+            if hasattr(self, "osd"):
+                self.osd.show_banner("듀얼모노 전환 실패", str(exc), ms=3000)
 
     # --- Video / Captions / Volume ---
     def toggle_captions(self) -> None:
@@ -940,18 +1014,37 @@ class MainWindow(QMainWindow):
     # --- Recording, Timeshift & Snapshot ---
     def toggle_recording(self) -> None:
         if self.engine.is_recording:
+            was_stealth = self.engine.recording_stealth
             rec_path, subs = self.engine.stop_recording()
-            self._update_rec_button_style(False)
-            self.refresh_recordings_table()
-            sub_note = f" (+ 자막 {len(subs)}파일)" if subs else ""
-            self.osd.show_banner("녹화 저장 완료", os.path.basename(rec_path) + sub_note, ms=3500)
+            self._after_recording_stopped(rec_path, subs, was_stealth=was_stealth)
         else:
             if not self.engine.current_channel:
                 QMessageBox.information(self, "녹화", "먼저 TV 채널을 수신하십시오.")
                 return
+            if self.file_playback_mode:
+                QMessageBox.information(self, "녹화", "파일 재생 중입니다. 실시간 방송으로 돌아간 뒤 녹화하십시오.")
+                return
             path = self.engine.start_recording()
+            if not path:
+                return  # the engine already reported why the file could not be created
             self._update_rec_button_style(True)
             self.osd.show_banner("● 실시간 무손실 녹화 시작", os.path.basename(path), ms=3000)
+
+    def _after_recording_stopped(self, rec_path: str, subs: list, was_stealth: bool = False, note: str = "") -> None:
+        """Bring every recording-related control back in line after a recording ended (any cause)."""
+        self._update_rec_button_style(False)
+        self.refresh_recordings_table()
+        if rec_path:
+            sub_note = f" (+ 자막 {len(subs)}파일)" if subs else ""
+            self.osd.show_banner(note or "녹화 저장 완료", os.path.basename(rec_path) + sub_note, ms=3500)
+        else:
+            self.osd.show_banner("녹화된 데이터 없음", note or "수신된 방송 데이터가 없어 파일을 만들지 않았습니다.", ms=4000)
+        ch = self.engine.current_channel
+        if was_stealth and ch is not None and not self.file_playback_mode and not self._cleaned_up:
+            # Stealth recording stopped the picture; show live TV again.
+            self.mpv.play(self.engine.live_url)
+            self.mpv.pause = False
+            self.lbl_st_mode.setText(f"DTV 실시간 | {ch.channel_number_str} {ch.name} (RF {ch.phys_channel})")
 
     def _prompt_timed_recording(self) -> None:
         if not self.engine.current_channel:
@@ -965,7 +1058,12 @@ class MainWindow(QMainWindow):
         if not ok:
             return
         if not self.engine.is_recording:
+            if self.file_playback_mode:
+                QMessageBox.information(self, "녹화", "파일 재생 중입니다. 실시간 방송으로 돌아간 뒤 녹화하십시오.")
+                return
             path = self.engine.start_recording(duration_minutes=mins)
+            if not path:
+                return
             self._update_rec_button_style(True)
             self.osd.show_banner(f"● {mins}분 지정 녹화 시작", os.path.basename(path), ms=3000)
         else:
@@ -986,13 +1084,24 @@ class MainWindow(QMainWindow):
         else:
             if not self.engine.current_channel:
                 return
+            if self.engine.recording_stealth:
+                return  # nothing is being shown during a stealth recording
             ts_path = self.engine.start_timeshift()
+            if not ts_path:
+                return
+            self._timeshift_full_notified = False
             self.seek_panel.setVisible(True)
             self.btn_timeshift.setText("⏪ 타임시프트 ON")
+            self.osd.set_caption("")  # live captions would run ahead of the delayed picture
             # Wait briefly for initial TS buffer write then open rolling file in mpv
-            QTimer.singleShot(700, lambda: self.mpv.play(ts_path))
+            QTimer.singleShot(700, lambda: self._open_timeshift_file(ts_path))
             self.osd.show_banner("타임시프트 활성화", "일시정지 및 되감기/탐색이 가능합니다.", ms=2500)
         QTimer.singleShot(40, self._sync_osd_geometry)
+
+    def _open_timeshift_file(self, ts_path: str) -> None:
+        # The user may have changed channel or returned to live during the 700 ms delay.
+        if self.engine.timeshift_active and self.engine.timeshift_path == ts_path and not self.file_playback_mode:
+            self.mpv.play(ts_path)
 
     def _return_to_live_tv(self) -> None:
         self.engine.stop_timeshift()
@@ -1008,15 +1117,17 @@ class MainWindow(QMainWindow):
             self.lbl_st_mode.setText(f"DTV 실시간 | {ch.channel_number_str} {ch.name} (RF {ch.phys_channel})")
             self.osd.show_banner("실시간 방송 복귀", f"{ch.channel_number_str} {ch.name}", ms=2000)
         QTimer.singleShot(40, self._sync_osd_geometry)
+        # The buffer file can be several GB; remove it once the player has let go of it.
+        QTimer.singleShot(1500, self.engine.cleanup_timeshift_file)
 
     def take_snapshot(self) -> None:
         snap_dir = os.path.join(self.storage.settings.recording_dir, "Snapshots")
-        os.makedirs(snap_dir, exist_ok=True)
         ch_name = self.engine.current_channel.name if self.engine.current_channel else "Capture"
         ext = self.storage.settings.snapshot_format
         fname = f"{sanitize_filename(ch_name)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{ext}"
         full = os.path.join(snap_dir, fname)
         try:
+            os.makedirs(snap_dir, exist_ok=True)
             self.mpv.command("screenshot-to-file", full, "video")
             self.osd.show_banner("📷 정지영상 캡처 저장", fname, ms=2500)
         except Exception as exc:
@@ -1026,22 +1137,22 @@ class MainWindow(QMainWindow):
     def play_recorded_file(self, path: str) -> None:
         if not os.path.isfile(path):
             return
+        if self.engine.recording_stealth:
+            self.osd.show_banner("스텔스 녹화 중", "녹화를 중지한 뒤 파일을 재생하십시오.", ms=3000)
+            return
         self.engine.stop_timeshift()
+        self.btn_timeshift.setText("⏪ 타임시프트")
         self.file_playback_mode = True
         self.playing_file_path = path
         self.seek_panel.setVisible(True)
         self.osd.set_caption("")
+        # The same-named .srt/.smi sidecar is loaded by mpv itself (sub-auto=exact). Calling
+        # "sub-add" right after play() fails because the file is not loaded yet.
         self.mpv.sub_visibility = True
+        self.mpv.aid = "auto"
         self.mpv.play(path)
         self.mpv.pause = False
-        base = os.path.splitext(path)[0]
-        for sub_ext in (".srt", ".smi"):
-            if os.path.isfile(base + sub_ext):
-                try:
-                    self.mpv.command("sub-add", base + sub_ext, "select")
-                except Exception:
-                    pass
-                break
+        self.btn_play_pause.setText("일시정지")
         self.lbl_st_mode.setText(f"파일 재생 | {os.path.basename(path)}")
         self.osd.show_banner("녹화 파일 재생", os.path.basename(path), ms=2800)
         QTimer.singleShot(600, self._populate_file_audio_tracks)
@@ -1191,8 +1302,16 @@ class MainWindow(QMainWindow):
     def _start_stealth_recording_now(self) -> None:
         if not self.engine.current_channel:
             return
+        if self.file_playback_mode:
+            return
         if not self.engine.is_recording:
             path = self.engine.start_recording(stealth=True)
+            if not path:
+                return
+            if self.engine.timeshift_active:
+                self.engine.stop_timeshift()
+                self.btn_timeshift.setText("⏪ 타임시프트")
+                self.seek_panel.setVisible(False)
             self._update_rec_button_style(True)
             self.mpv.command("stop")
             self.osd.set_caption("")
@@ -1259,14 +1378,28 @@ class MainWindow(QMainWindow):
         self.refresh_channel_table()
 
     def open_channel_scanner(self) -> None:
+        if self.engine.is_recording:
+            QMessageBox.information(self, "채널 검색", "녹화 중에는 채널 검색을 할 수 없습니다. 녹화를 먼저 중지하십시오.")
+            return
         was_ch = self.engine.current_channel
         dlg = ChannelScanDialog(self.engine, self)
         dlg.exec()
         self.refresh_channel_table()
-        if was_ch:
-            self.tune_to_channel(was_ch)
-        elif self.storage.channels:
-            self.tune_to_channel(self.storage.channels[0])
+        # The scan left the tuner on the last scanned RF and may have rebuilt the channel list:
+        # look the previous channel up again and always retune.
+        target = None
+        if was_ch is not None:
+            target = self.storage.find_channel(was_ch.key) or next(
+                (
+                    c for c in self.storage.channels
+                    if (c.input_type, c.phys_channel, c.video_pid) == (was_ch.input_type, was_ch.phys_channel, was_ch.video_pid)
+                ),
+                None,
+            )
+        if target is None and self.storage.channels:
+            target = self.storage.channels[0]
+        if target is not None:
+            self.tune_to_channel(target)
 
     def _add_channel_manual(self) -> None:
         dlg = ChannelEditDialog(None, self)
@@ -1279,11 +1412,15 @@ class MainWindow(QMainWindow):
         ch = self._selected_channel()
         if not ch:
             return
+        old_key = ch.key
         dlg = ChannelEditDialog(ch, self)
         if dlg.exec() == ChannelEditDialog.Accepted:
             dlg.result_channel()
             self.storage.save_channels()
+            # Schedules and "last channel" refer to channels by key; follow the edit.
+            self.storage.notify_key_remap({old_key: ch.key})
             self.refresh_channel_table()
+            self.refresh_schedule_table()
 
     def _toggle_selected_favorite(self) -> None:
         ch = self._selected_channel()
@@ -1296,8 +1433,9 @@ class MainWindow(QMainWindow):
         ch = self._selected_channel()
         if not ch:
             return
-        self.storage.channels = [c for c in self.storage.channels if c.key != ch.key]
-        self.storage.save_channels()
+        # Remembered as deleted so that live PSIP discovery does not add it back by itself;
+        # an explicit channel scan restores it.
+        self.storage.delete_channel(ch.key)
         self.refresh_channel_table()
 
     # --- EPG Tab Actions ---
@@ -1307,7 +1445,7 @@ class MainWindow(QMainWindow):
             self.tbl_epg.setRowCount(0)
             return
         self.lbl_epg_ch.setText(f"[{target.channel_number_str} {target.name}] 실시간 방송 편성표")
-        events = self.engine.analyzer.get_epg_events(target.source_id) if target.source_id else []
+        events = self.engine.epg_events_for(target)  # per physical mux, not by source_id alone
         q = self.edt_epg_search.text().strip().lower()
         if q:
             events = [e for e in events if q in e.title.lower() or q in e.description.lower()]
@@ -1341,7 +1479,7 @@ class MainWindow(QMainWindow):
             return None, None
         ch_key, ev_id, src_id = it.data(Qt.UserRole)
         ch = next((c for c in self.storage.channels if c.key == ch_key), None)
-        ev = self.engine.analyzer.epg_by_source.get(src_id, {}).get(ev_id)
+        ev = self.engine.find_epg_event(ch, ev_id)
         return ch, ev
 
     def _on_epg_row_selected(self) -> None:
@@ -1387,7 +1525,7 @@ class MainWindow(QMainWindow):
         rep_map = {"once": "1회", "daily": "매일", "weekly": "매주"}
         mode_map = {"record": "녹화", "stealth": "스텔스녹화", "watch": "시청"}
         for r, s in enumerate(items):
-            st_lbl = "진행중" if (self.scheduler.active_job and self.scheduler.active_job.id == s.id) else ("대기" if s.enabled else "꺼짐")
+            st_lbl = {"active": "진행중", "waiting": "대기", "expired": "만료", "disabled": "꺼짐"}[self.scheduler.status_of(s)]
             it_st = QTableWidgetItem(st_lbl)
             it_st.setData(Qt.UserRole, s.id)
             t_txt = f"{s.start_dt.strftime('%m/%d %H:%M')}~{s.end_dt.strftime('%H:%M')} ({rep_map.get(s.repeat, s.repeat)})"
@@ -1429,8 +1567,10 @@ class MainWindow(QMainWindow):
     def _toggle_schedule_enabled(self) -> None:
         s = self._selected_schedule()
         if s:
-            s.enabled = not s.enabled
-            self.scheduler.save()
+            if not s.enabled and self.scheduler.status_of(s) == "expired":
+                QMessageBox.information(self, "예약", "이미 지난 1회 예약입니다. [편집]에서 시각을 바꾸면 다시 사용할 수 있습니다.")
+                return
+            self.scheduler.set_enabled(s.id, not s.enabled)
             self.refresh_schedule_table()
 
     def _delete_schedule(self) -> None:
@@ -1440,8 +1580,8 @@ class MainWindow(QMainWindow):
             self.refresh_schedule_table()
 
     def _enter_scheduled_hibernate(self) -> None:
-        if not any(s.enabled for s in self.scheduler.schedules):
-            QMessageBox.information(self, "최대절전 대기", "활성화된 예약 녹화가 없습니다. 먼저 예약을 등록하십시오.")
+        if not self.scheduler.has_pending():
+            QMessageBox.information(self, "최대절전 대기", "앞으로 실행될 예약 녹화가 없습니다. 먼저 예약을 등록하십시오.")
             return
         ans = QMessageBox.question(
             self,
@@ -1458,11 +1598,21 @@ class MainWindow(QMainWindow):
         if os.path.isdir(rec_root):
             for ext in ("*.ts", "*.mp4", "*.mkv", "*.tp", "*.mpg"):
                 files.extend(glob.glob(os.path.join(rec_root, "**", ext), recursive=True))
-        files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-        self.tbl_recs.setRowCount(len(files))
-        for r, p in enumerate(files):
-            sz_mb = os.path.getsize(p) / (1024 * 1024)
-            dt = datetime.fromtimestamp(os.path.getmtime(p)).strftime("%Y-%m-%d %H:%M")
+        # stat each file once; a file may vanish (deleted, remux temp renamed) while we list
+        rows = []
+        for p in files:
+            if ".remuxing." in os.path.basename(p):
+                continue
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            rows.append((st.st_mtime, st.st_size, p))
+        rows.sort(reverse=True)
+        self.tbl_recs.setRowCount(len(rows))
+        for r, (mtime, size, p) in enumerate(rows):
+            sz_mb = size / (1024 * 1024)
+            dt = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
             it_name = QTableWidgetItem(os.path.basename(p))
             it_name.setData(Qt.UserRole, p)
             it_sz = QTableWidgetItem(f"{sz_mb:,.1f} MB")
@@ -1502,7 +1652,8 @@ class MainWindow(QMainWindow):
 
     # --- Background Callbacks (Main Qt Thread) ---
     def _on_caption_ui(self, text: str, service: int) -> None:
-        if not self.file_playback_mode:
+        # Live captions belong to the live picture only (not to a file or the delayed timeshift).
+        if not self.file_playback_mode and not self.engine.timeshift_active:
             self.osd.set_caption(text)
 
     def _on_channels_discovered_ui(self, chs: object) -> None:
@@ -1531,38 +1682,81 @@ class MainWindow(QMainWindow):
         self.lbl_st_mode.setText(f"오류: {msg}")
         self.osd.show_banner("수신 오류", msg, ms=5000)
 
+    def _schedule_failed(self, job: RecordingSchedule, reason: str) -> None:
+        """A scheduled job could not start: free the scheduler slot and say why (no silent miss)."""
+        self.scheduler.abort_active(job.id)
+        self.refresh_schedule_table()
+        self.tray.showMessage(__app_name__, f"예약 실행 실패: {job.title}\n{reason}", QSystemTrayIcon.Warning, 8000)
+        self.lbl_st_mode.setText(f"예약 실행 실패: {job.title} — {reason}")
+
     def _on_schedule_start_ui(self, job: RecordingSchedule) -> None:
+        if self._cleaned_up:
+            return
         target = next((c for c in self.storage.channels if c.key == job.channel_key), None)
         if not target:
+            self._schedule_failed(job, f"예약한 채널({job.channel_label})이 채널 목록에 없습니다.")
             return
         if self.engine.is_recording:
-            self.engine.stop_recording()
+            # A scheduled job takes the single tuner over from a manual recording.
+            was_stealth = self.engine.recording_stealth
+            rec_path, subs = self.engine.stop_recording()
+            self._after_recording_stopped(rec_path, subs, was_stealth=was_stealth, note="예약 시작으로 녹화 종료")
         stealth = job.mode == "stealth"
-        self.tune_to_channel(target, stealth=stealth)
+        if not self.tune_to_channel(target, stealth=stealth):
+            self._schedule_failed(job, "TV 카드를 열 수 없어 채널을 수신하지 못했습니다.")
+            return
+        self._sched_rec_path = ""
         if job.mode in ("record", "stealth"):
             path = self.engine.start_recording(custom_title=job.title, stealth=stealth)
+            if not path:
+                self._schedule_failed(job, "녹화 파일을 만들 수 없습니다 (저장 폴더/디스크 공간 확인).")
+                return
+            self._sched_rec_path = path
             self._update_rec_button_style(True)
             self.tray.showMessage(__app_name__, f"예약 녹화 시작: {job.title}\n{os.path.basename(path)}", QSystemTrayIcon.Information, 3500)
         self.refresh_schedule_table()
 
-    def _on_schedule_stop_ui(self, job: RecordingSchedule) -> None:
-        if self.engine.is_recording:
-            rec_path, _ = self.engine.stop_recording()
-            self._update_rec_button_style(False)
-            self.refresh_recordings_table()
-            self.tray.showMessage(__app_name__, f"예약 녹화 완료: {os.path.basename(rec_path)}", QSystemTrayIcon.Information, 3500)
+    def _on_schedule_stop_ui(self, job: RecordingSchedule, cancelled: bool = False) -> None:
+        if self._cleaned_up:
+            return
+        # Only stop the file this job started; a manual recording begun later is left alone.
+        if self.engine.is_recording and self._sched_rec_path and self.engine.recording_path == self._sched_rec_path:
+            was_stealth = self.engine.recording_stealth
+            rec_path, subs = self.engine.stop_recording()
+            self._after_recording_stopped(rec_path, subs, was_stealth=was_stealth)
+            title = "예약 녹화 취소됨" if cancelled else "예약 녹화 완료"
+            self.tray.showMessage(__app_name__, f"{title}: {os.path.basename(rec_path) or job.title}", QSystemTrayIcon.Information, 3500)
+        self._sched_rec_path = ""
         self.refresh_schedule_table()
 
+        if cancelled:
+            return  # deleted/disabled by the user: never run the post action (e.g. shutdown)
         if job.post_action == "close":
             self._quit_app()
         elif job.post_action in ("sleep", "hibernate", "shutdown"):
-            ScheduleController.execute_power_action(job.post_action)
+            # Let a running MP4/MKV remux finish first; _tick_ui executes the action afterwards.
+            self._pending_power_action = job.post_action
+            self._power_wait_ticks = 0
+
+    def _on_recording_finished_ui(self, info: object) -> None:
+        """The engine ended a recording by itself (timer, write error, tuner loss)."""
+        if self._cleaned_up or not isinstance(info, dict):
+            return
+        reason = info.get("reason", "")
+        note = {"timer": "지정 시간 녹화 완료", "error": "녹화 중단됨"}.get(reason, "")
+        self._sched_rec_path = ""
+        self._after_recording_stopped(info.get("path", ""), info.get("subtitles", []), note=note)
+        msg = info.get("message", "")
+        if reason == "error" and msg:
+            self.lbl_st_mode.setText(f"오류: {msg}")
+            self.tray.showMessage(__app_name__, msg, QSystemTrayIcon.Warning, 8000)
 
     def _on_sleep_timer_due_ui(self) -> None:
         if self.engine.is_recording:
-            self.engine.stop_recording()
-            self._update_rec_button_style(False)
-        ScheduleController.execute_power_action("hibernate")
+            rec_path, subs = self.engine.stop_recording()
+            self._after_recording_stopped(rec_path, subs)
+        self._pending_power_action = "hibernate"
+        self._power_wait_ticks = 0
 
     # --- Periodic UI Status Tick ---
     def _tick_ui(self) -> None:
@@ -1578,6 +1772,26 @@ class MainWindow(QMainWindow):
                 self.lbl_st_av.setText(f"{w}x{h}{fps_str}{aud_str}")
         except Exception:
             pass
+
+        # Keep the PC awake during manual recordings as well (scheduled ones already do).
+        self.scheduler.set_keep_awake(self.engine.is_recording or self.engine.pending_remux > 0)
+
+        # Post action (sleep/hibernate/shutdown) waits for an unfinished remux, at most 30 minutes.
+        if self._pending_power_action:
+            self._power_wait_ticks += 1
+            if self.engine.pending_remux == 0 or self._power_wait_ticks > 3600:
+                action, self._pending_power_action = self._pending_power_action, ""
+                if not self.engine.is_recording:
+                    ScheduleController.execute_power_action(action)
+
+        # Timeshift buffer limit reached: tell the user once instead of silently freezing at the end.
+        if self.engine.timeshift_active and self.engine.timeshift_full and not self._timeshift_full_notified:
+            self._timeshift_full_notified = True
+            self.osd.show_banner(
+                "타임시프트 버퍼 한도 도달",
+                f"{self.storage.settings.timeshift_minutes}분 버퍼가 가득 찼습니다. [실시간 방송 복귀]를 누르십시오.",
+                ms=6000,
+            )
 
         # Recording live size & elapsed timer
         if self.engine.is_recording:

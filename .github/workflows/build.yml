@@ -58,6 +58,16 @@ jobs:
         shell: pwsh
         run: python scripts/ci_pytest.py
 
+      - name: Stability check (GUI and engine tests five more times, pull requests only)
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: pwsh
+        run: |
+          for ($i = 1; $i -le 5; $i++) {
+            python -m pytest -p no:cacheprovider tests/test_gui_smoke.py tests/test_engine.py
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Stability::run $i of 5 failed (exit code $LASTEXITCODE)"; exit 1 }
+          }
+          Write-Host "::notice title=Stability::GUI and engine tests passed five more times in a row"
+
       - name: Native BDA engine (compile check + enumeration)
         shell: pwsh
         run: |

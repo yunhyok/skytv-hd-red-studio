@@ -20,6 +20,8 @@ def main() -> int:
     code = subprocess.call(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", f"--junitxml={junit}", "-rs"], cwd=ROOT
     )
+    if code < 0 or code > 5:  # pytest itself only returns 0..5: the interpreter crashed
+        print(f"::error title=pytest::the test process crashed (exit code {code} = 0x{code & 0xFFFFFFFF:08X})")
     try:
         suite = ET.parse(junit).getroot()
         suite = suite if suite.tag == "testsuite" else suite.find("testsuite")

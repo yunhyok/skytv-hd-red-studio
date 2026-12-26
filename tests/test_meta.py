@@ -15,6 +15,14 @@ def read(rel: str, encoding: str = "utf-8-sig") -> str:
         return f.read()
 
 
+def test_faulthandler_stays_off_while_libmpv_runs():
+    # See the note in pyproject.toml: with faulthandler enabled the suite crashed intermittently
+    # on Windows (access violation inside the traceback dump triggered by a LuaJIT exception).
+    import faulthandler
+
+    assert not faulthandler.is_enabled()
+
+
 def test_installer_default_version_matches_the_package():
     iss = read("installer/skytv.iss")
     m = re.search(r'#define MyAppVersion "([^"]+)"', iss)

@@ -47,7 +47,7 @@ Name: "custom"; Description: "사용자 지정 선택 설치"; Flags: iscustom
 
 [Components]
 Name: "app"; Description: "SKYTV HD RED Studio 전용 디지털 TV 수신·녹화 애플리케이션"; Types: app_only full custom; Flags: fixed
-Name: "driver"; Description: "SKYTV HD RED Windows 11 64-bit WHQL BDA 드라이버 등록 및 설치 (v6.0.103.2)"; Types: full
+Name: "driver"; Description: "SKYTV HD RED Windows 11 64-bit BDA 드라이버 등록 및 설치 (v6.0.103.2, 제조사 서명)"; Types: full
 
 [Tasks]
 Name: "desktopicon"; Description: "바탕화면에 바로가기 아이콘 만들기"; GroupDescription: "추가 작업:"
@@ -99,7 +99,7 @@ var
 begin
   if (CurStep <> ssPostInstall) or (not WizardIsComponentSelected('driver')) then
     Exit;
-  WizardForm.StatusLabel.Caption := 'SKYTV HD RED Windows 11 64-bit WHQL 드라이버 등록 중...';
+  WizardForm.StatusLabel.Caption := '드라이버 등록 중... Windows 보안 창이 나타나면 [설치]를 선택하십시오.';
   Started := Exec('powershell.exe',
     '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\driver\Install-SkyTvDriver.ps1') + '" -Action Install',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

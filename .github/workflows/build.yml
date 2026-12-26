@@ -126,6 +126,11 @@ jobs:
         shell: pwsh
         run: ./scripts/ci_install_test.ps1 -Installer "installer_out\${{ steps.setup.outputs.name }}" -Mode CurrentUser -Version '${{ steps.meta.outputs.version }}' -Media tests\data\sample_2audio.ts
 
+      - name: Driver install prompt (informational)
+        continue-on-error: true
+        shell: pwsh
+        run: ./scripts/ci_driver_prompt_probe.ps1
+
       - name: Collect build information
         if: always()
         shell: pwsh

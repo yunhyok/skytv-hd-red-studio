@@ -35,7 +35,7 @@ def test_release_notes_exist_for_this_version():
 
 
 def test_driver_package_is_byte_identical_to_the_signed_original():
-    # The WHQL catalog lists the hash of each file. If git converts the INF's CRLF line endings
+    # The signed catalog lists the hash of each file. If git converts the INF's CRLF line endings
     # (it did before .gitattributes marked the folder as binary) Windows refuses the driver.
     ps1 = read("driver/Install-SkyTvDriver.ps1")
     expected = dict(re.findall(r"'([\w\\.]+)'\s*=\s*'([0-9A-F]{64})'", ps1))

@@ -234,7 +234,7 @@ def run_selftest(argv: List[str]) -> int:
 
     report.run("engine_start_returns", check_daemon)
 
-    # ---- 5. bundled driver package: file hashes + WHQL catalog signature
+    # ---- 5. bundled driver package: file hashes + catalog signature
     if sys.platform == "win32":
 
         def check_driver(d: Dict[str, object]) -> bool:

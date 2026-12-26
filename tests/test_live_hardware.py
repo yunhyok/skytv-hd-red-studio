@@ -4,7 +4,7 @@ Live verification with a real SKYTV HD RED card on Windows 11 x64 (opt-in):
     set SKYTV_LIVE_TEST=1
     pytest tests/test_live_hardware.py -s
 
-1. Driver diagnostics & WHQL catalog integrity
+1. Driver diagnostics & catalog integrity
 2. Live BDA tuning, PSIP VCT/EIT/ETT, secondary AC-3 discovery, SPTS HTTP streaming,
    lossless .ts recording and MainWindow start-up/shutdown.
 The RF channel below (cable 18) is the author's local EBS mux; change it to one you receive.
@@ -35,8 +35,8 @@ pytestmark = pytest.mark.skipif(
 def test_driver_diagnostics() -> None:
     diag = diagnose_driver()
     assert diag.get("Is64Bit") is True, f"Expected 64-bit OS: {diag}"
-    assert diag.get("PackageValid") is True, f"WHQL driver package check failed: {diag}"
-    print("[PASS] Driver diagnostics & WHQL signature:", diag.get("DeviceName"), diag.get("DeviceStatus"))
+    assert diag.get("PackageValid") is True, f"driver package check failed: {diag}"
+    print("[PASS] Driver diagnostics & signature:", diag.get("DeviceName"), diag.get("DeviceStatus"))
 
 
 def test_live_gui_and_bda_recording() -> None:

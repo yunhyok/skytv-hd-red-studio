@@ -4,7 +4,7 @@ Dialogs for SKYTV HD RED Studio:
 - ChannelEditDialog (Manual channel add & channel edit)
 - ScheduleEditDialog (Once / Daily / Weekly / Stealth / Post-recording power action)
 - SettingsDialog (Recording folder, format, caption style/offset, timeshift, padding)
-- DriverManagerDialog (Windows 11 x64 WHQL driver status, HVCI check, Install/Backup/Repair)
+- DriverManagerDialog (Windows 11 x64 driver status, HVCI check, Install/Backup/Repair)
 """
 from __future__ import annotations
 
@@ -544,7 +544,7 @@ class DriverManagerDialog(BaseDarkDialog):
         self.resize(560, 410)
 
         lay = QVBoxLayout(self)
-        grp = QGroupBox("시스템 및 WHQL 드라이버 진단")
+        grp = QGroupBox("시스템 및 드라이버 진단")
         self.form = QFormLayout(grp)
         self.lbl_os = QLabel("-")
         self.lbl_pkg = QLabel("-")
@@ -559,7 +559,7 @@ class DriverManagerDialog(BaseDarkDialog):
         lay.addWidget(grp)
 
         info = QLabel(
-            "• 본 프로그램에는 스카이디지털 최종 WHQL 교차 서명된 Windows x64 드라이버(v6.0.103.2)가 무수정 보존되어 있습니다.\n"
+            "• 본 프로그램에는 스카이디지털이 서명한 Windows x64 드라이버(v6.0.103.2, 2010년 제조사 교차 서명 — WHQL 인증은 아님)가 무수정 보존되어 있습니다. 설치 중 Windows 보안 확인 창이 나타나면 [설치]를 선택하십시오.\n"
             "• 현재 드라이버가 이미 정상 동작 중(OK)이라면 재설치할 필요가 없습니다.\n"
             "• 새 Windows 11 PC에 설치할 때 '메모리 무결성(HVCI)'이 켜져 있으면 드라이버 로드가 차단(코드 39)될 수 있습니다."
         )
@@ -636,7 +636,7 @@ class DriverManagerDialog(BaseDarkDialog):
         else:
             self.lbl_os.setText("확인 불가")
         if d.get("PackageValid"):
-            self.lbl_pkg.setText("정상 (WHQL 서명 유효 — v6.0.103.2)")
+            self.lbl_pkg.setText("정상 (제조사 서명 유효 — v6.0.103.2)")
             self.lbl_pkg.setStyleSheet("color: #7ee787; font-weight: 600;")
         else:
             self.lbl_pkg.setText(f"오류: {d.get('Error', '확인 불가')}")

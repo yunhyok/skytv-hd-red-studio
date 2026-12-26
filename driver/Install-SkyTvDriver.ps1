@@ -27,7 +27,9 @@ if ($PSVersionTable.PSVersion.Major -le 5) {
 }
 
 # Full SHA-256 of the unmodified manufacturer package. The INF must keep its CRLF line
-# endings: the WHQL catalog (skytvhdred.cat) lists the hash of exactly these bytes.
+# endings: the signed catalog (skytvhdred.cat) lists the hash of exactly these bytes.
+# The catalog is signed by the manufacturer (SKYDigital Inc., cross-signed in 2010), not by
+# Microsoft's WHQL publisher, so Windows asks the user to confirm the publisher on install.
 $ExpectedHashes = @{
     'skyhdred.inf'         = 'BF0D5C2CEFCC9CBA767D3C180A7C99922742F69736584F129E15F874C5C14725'
     'amd64\skytvhdred.cat' = '906FFF0C790994DA60C11E994715CF03B46A40B7CFEC7842BBF8C09254628FCB'
@@ -99,7 +101,7 @@ function Test-DriverPackageIntegrity {
     }
     $sig = Get-AuthenticodeSignature -LiteralPath $CatPath
     if ($sig.Status -ne 'Valid') {
-        throw "WHQL 카탈로그 디지털 서명이 유효하지 않습니다: $($sig.Status)"
+        throw "드라이버 카탈로그 디지털 서명이 유효하지 않습니다: $($sig.Status)"
     }
     return $sig.SignerCertificate.Subject
 }
@@ -173,7 +175,7 @@ try {
         if (-not [System.Environment]::Is64BitOperatingSystem) {
             throw "이 드라이버 패키지는 Windows 64-bit 전용입니다."
         }
-        Write-Step "[1/4] WHQL 서명 및 드라이버 파일 무결성 검증 중..." Cyan
+        Write-Step "[1/4] 제조사 서명 및 드라이버 파일 무결성 검증 중..." Cyan
         $signer = Test-DriverPackageIntegrity
         Write-Step "  서명 확인 완료: $signer" Green
 
@@ -187,6 +189,7 @@ try {
         }
 
         Write-Step "[3/4] pnputil을 통해 Windows DriverStore에 드라이버 등록 및 설치 중..." Cyan
+        Write-Step "  'Windows 보안' 창이 나타나면 게시자(SKYDigital Inc.)를 확인하고 [설치]를 선택하십시오." Yellow
         & pnputil.exe /add-driver "$InfPath" /install | ForEach-Object { Write-Step "  $_" }
         $pnpExit = $LASTEXITCODE
         # 259 = ERROR_NO_MORE_ITEMS (already up to date), 3010 = success, reboot required

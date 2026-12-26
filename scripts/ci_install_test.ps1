@@ -33,6 +33,9 @@ function Run-Wait([string]$file, [string[]]$argList, [int]$timeoutSec = 600) {
     return $p.ExitCode
 }
 function Driver-Listed { return [bool]((& pnputil.exe /enum-drivers) -match 'skyhdred\.inf') }
+function Open-Windows {
+    return (Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { "$($_.ProcessName): $($_.MainWindowTitle)" }) -join ' | '
+}
 
 if ($Mode -eq 'AllUsers') {
     $scope = '/ALLUSERS'; $type = 'full'; $hive = 'HKLM:'
@@ -45,11 +48,27 @@ $exe = Join-Path $appDir $ExeName
 $regPath = "$hive\$UninstSub"
 $log = Join-Path $OutDir "install_$Mode.log"
 
+# ---- driver publisher ------------------------------------------------------------------------
+# The catalog is signed by the manufacturer, not by Microsoft's WHQL publisher, so Windows shows
+# a "Windows Security" prompt on install. Nobody can click it here: trust the publisher first,
+# which is what a user does by choosing [Install] on that prompt.
+$publisher = $null
+if ($Mode -eq 'AllUsers') {
+    $cat = Join-Path $PSScriptRoot '..\driver\win11_x64\amd64\skytvhdred.cat'
+    $sig = Get-AuthenticodeSignature -LiteralPath $cat
+    $publisher = $sig.SignerCertificate
+    if ($sig.Status -ne 'Valid' -or -not $publisher) { Fail "driver catalog signature status: $($sig.Status)" }
+    Note "driver catalog signer: $($publisher.Subject) (issued by $($publisher.Issuer); valid $($publisher.NotBefore.ToString('yyyy-MM-dd')) to $($publisher.NotAfter.ToString('yyyy-MM-dd'))); status $($sig.Status). Added to TrustedPublisher for this test."
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher', 'LocalMachine')
+    $store.Open('ReadWrite'); $store.Add($publisher); $store.Close()
+}
+
 # ---- install -------------------------------------------------------------------------------
 $code = Run-Wait $Installer @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', $scope, "/TYPE=$type", "/LOG=`"$log`"")
 if ($code -ne 0) {
-    $tail = if (Test-Path $log) { (Get-Content $log -Tail 15) -join "`n" } else { '(no log)' }
-    Fail "Setup exit code $code`n$tail"
+    $tail = if (Test-Path $log) { (Get-Content $log -Tail 8) -join "`n" } else { '(no log)' }
+    $what = if ($code -eq -999) { 'Setup did not finish within 10 minutes' } else { "Setup exit code $code" }
+    Fail "$what. Open windows: $(Open-Windows)`n$tail"
 }
 if (-not (Test-Path -LiteralPath $exe)) { Fail "not installed where expected: $exe" }
 $reg = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
@@ -109,6 +128,8 @@ if ($Mode -eq 'AllUsers') {
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $appDir 'driver\Install-SkyTvDriver.ps1') -Action Uninstall 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0 -or (Driver-Listed)) { Fail "driver uninstall failed (exit code $LASTEXITCODE)`n$out" }
     Note 'driver package removed again by Install-SkyTvDriver.ps1 -Action Uninstall'
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('TrustedPublisher', 'LocalMachine')
+    $store.Open('ReadWrite'); $store.Remove($publisher); $store.Close()
 }
 
 # ---- uninstall ------------------------------------------------------------------------------

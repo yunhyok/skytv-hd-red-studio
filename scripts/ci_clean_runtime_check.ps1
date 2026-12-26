@@ -32,10 +32,16 @@ $ErrorActionPreference = 'Continue'
 $sys = @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll') | Where-Object { Test-Path (Join-Path $env:SystemRoot "System32\$_") }
 Write-Output ('SYSTEM32_HAS=' + ($sys -join ','))
 foreach ($case in 'with','alone') {
-    $p = Start-Process -FilePath "C:\t\$case\skytv_bda.exe" -ArgumentList '--enum' -PassThru -NoNewWindow -RedirectStandardOutput "C:\t\$case.out" -RedirectStandardError "C:\t\$case.err"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "C:\t\$case\skytv_bda.exe"
+    $psi.Arguments = '--enum'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $task = $p.StandardOutput.ReadToEndAsync()
     if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { }; Write-Output ("EXIT_$case=TIMEOUT"); continue }
     Write-Output ("EXIT_$case=" + $p.ExitCode)
-    Write-Output ("OUT_$case=" + ((Get-Content "C:\t\$case.out" -Raw -ErrorAction SilentlyContinue) -replace '\s+', ' '))
+    Write-Output ("OUT_$case=" + ($task.Result -replace '\s+', ' '))
 }
 '@
 Set-Content -LiteralPath "$work\check.ps1" -Value $inner -Encoding ASCII
@@ -60,6 +66,10 @@ if ($notFound -contains $with -or $with -eq 'TIMEOUT') {
     Write-Host "::error title=$title::skytv_bda.exe does not start with the bundled DLLs on a system without the VC++ runtime (exit $with)"
     exit 1
 }
-$control = if ($notFound -contains $alone) { 'the exe alone fails with STATUS_DLL_NOT_FOUND as expected' } else { "unexpected: the exe alone exited with $alone" }
-Write-Host "::notice title=$title::Server Core container without a VC++ runtime: with bundled DLLs exit $with, output '$(Val 'OUT_with')'; control: $control"
+if ($with -ne '0') {
+    Write-Host "::error title=$title::skytv_bda.exe --enum exited with $with on a system without the VC++ runtime"
+    exit 1
+}
+if ($notFound -notcontains $alone) { Skip "control failed: the exe without the DLLs exited with '$alone' instead of STATUS_DLL_NOT_FOUND, so the image proves nothing" }
+Write-Host "::notice title=$title::Server Core container without a VC++ runtime: with the bundled DLLs exit 0, output '$(Val 'OUT_with')'; control (exe alone) exit $alone = STATUS_DLL_NOT_FOUND"
 exit 0

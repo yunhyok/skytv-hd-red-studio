@@ -16,6 +16,7 @@ if (-not (Test-Path -LiteralPath $Exe)) {
 $argList = @('--selftest', "`"$json`"")
 if ($Media) { $argList += @('--media', "`"$((Resolve-Path $Media).Path)`"") }
 $proc = Start-Process -FilePath $Exe -ArgumentList $argList -PassThru
+$null = $proc.Handle   # without this ExitCode stays empty after the process has ended
 if (-not $proc.WaitForExit(300000)) {
     try { $proc.Kill() } catch { }
     Write-Host "::error title=Self test ($Label)::did not finish within 5 minutes"

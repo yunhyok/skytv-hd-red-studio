@@ -16,6 +16,16 @@ param(
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
+# Started from a PowerShell 7 session (directly or through another program), Windows PowerShell
+# inherits a PSModulePath that lists PowerShell 7's module folders first. Its own modules are
+# then shadowed and commands such as Get-FileHash or Get-CimInstance stop working.
+if ($PSVersionTable.PSVersion.Major -le 5) {
+    $ownModules = Join-Path $PSHOME 'Modules'
+    $modulePaths = @($env:PSModulePath -split ';' | Where-Object { $_ -and ($_ -notmatch '\\PowerShell\\(\d+\\)?Modules\\?$') })
+    if ($modulePaths -notcontains $ownModules) { $modulePaths += $ownModules }
+    $env:PSModulePath = ($modulePaths -join ';')
+}
+
 # Full SHA-256 of the unmodified manufacturer package. The INF must keep its CRLF line
 # endings: the WHQL catalog (skytvhdred.cat) lists the hash of exactly these bytes.
 $ExpectedHashes = @{
@@ -63,13 +73,26 @@ function Get-HvciStatus {
     }
 }
 
+function Get-Sha256Hex {
+    # .NET directly: Get-FileHash is a script function that depends on module auto-loading
+    param([string]$Path)
+    $algo = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        return ([System.BitConverter]::ToString($algo.ComputeHash($stream))).Replace('-', '').ToUpperInvariant()
+    } finally {
+        $stream.Dispose()
+        $algo.Dispose()
+    }
+}
+
 function Test-DriverPackageIntegrity {
     foreach ($rel in $ExpectedHashes.Keys) {
         $full = Join-Path $DriverDir $rel
         if (-not (Test-Path -LiteralPath $full)) {
             throw "필수 드라이버 파일이 누락되었습니다: $full"
         }
-        $sha = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToUpperInvariant()
+        $sha = Get-Sha256Hex $full
         if ($sha -ne $ExpectedHashes[$rel]) {
             throw "파일 무결성(SHA-256) 불일치: $rel (예상 $($ExpectedHashes[$rel].Substring(0, 16))..., 실제 $($sha.Substring(0, 16))...)"
         }

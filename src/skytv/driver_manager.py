@@ -24,6 +24,26 @@ def get_driver_script_path() -> str:
     return internal if os.path.isfile(internal) else cand
 
 
+def powershell_exe() -> str:
+    """Windows PowerShell 5.1 by full path (PATH may list PowerShell 7 or nothing useful)."""
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    cand = os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return cand if os.path.isfile(cand) else "powershell.exe"
+
+
+def powershell_env() -> Dict[str, str]:
+    """Environment for the Windows PowerShell child.
+
+    When this program was started from a PowerShell 7 session, PSModulePath lists PowerShell 7's
+    module folders; Windows PowerShell then fails to load its own modules (Get-FileHash,
+    Get-CimInstance). Without the variable it builds its default path.
+    """
+    env = dict(os.environ)
+    for key in [k for k in env if k.upper() == "PSMODULEPATH"]:
+        del env[key]
+    return env
+
+
 def diagnose_driver() -> Dict[str, object]:
     script = get_driver_script_path()
     if not os.path.isfile(script):
@@ -34,7 +54,7 @@ def diagnose_driver() -> Dict[str, object]:
     try:
         proc = subprocess.run(
             [
-                "powershell.exe",
+                powershell_exe(),
                 "-NoProfile",
                 "-ExecutionPolicy",
                 "Bypass",
@@ -49,6 +69,7 @@ def diagnose_driver() -> Dict[str, object]:
             errors="replace",
             timeout=60,
             creationflags=_no_window_flags(),
+            env=powershell_env(),
         )
         line = next((ln.strip() for ln in reversed(proc.stdout.splitlines()) if ln.strip().startswith("{")), "")
         if line:
@@ -64,7 +85,7 @@ def run_driver_action(action: str, backup_dir: str = "") -> tuple[bool, str]:
     if not os.path.isfile(script):
         return False, f"드라이버 패키지가 없습니다: {script}"
     cmd = [
-        "powershell.exe",
+        powershell_exe(),
         "-NoProfile",
         "-ExecutionPolicy",
         "Bypass",
@@ -85,6 +106,7 @@ def run_driver_action(action: str, backup_dir: str = "") -> tuple[bool, str]:
             # Install/Uninstall wait for the UAC prompt and for pnputil; 2 minutes was too short
             timeout=120 if action == "Backup" else 900,
             creationflags=_no_window_flags(),
+            env=powershell_env(),
         )
         msg = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode == 0:

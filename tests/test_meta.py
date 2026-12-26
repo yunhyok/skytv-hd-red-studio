@@ -71,3 +71,21 @@ def test_uninstall_matches_only_this_driver_package():
     ps1 = read("driver/Install-SkyTvDriver.ps1")
     uninstall = ps1[ps1.index("function Get-SkyTvOemInfNames"):]
     assert "SKYDIGITAL" not in uninstall.split("return ,$names")[0].replace("SKYDIGITAL products", "")
+
+
+def test_driver_script_does_not_depend_on_module_autoloading():
+    # Run from a PowerShell 7 session, Windows PowerShell 5.1 cannot auto-load Get-FileHash
+    # (CI caught this: the driver dialog reported the package as invalid).
+    ps1 = read("driver/Install-SkyTvDriver.ps1")
+    code = [ln for ln in ps1.splitlines() if not ln.strip().startswith("#")]
+    assert not [ln for ln in code if "Get-FileHash" in ln]
+    assert "$env:PSModulePath = " in ps1
+
+
+def test_powershell_child_gets_a_clean_module_path(monkeypatch):
+    from skytv import driver_manager
+
+    monkeypatch.setenv("PSModulePath", r"C:\Program Files\PowerShell\7\Modules")
+    env = driver_manager.powershell_env()
+    assert not [k for k in env if k.upper() == "PSMODULEPATH"]
+    assert "PATH" in {k.upper() for k in env}

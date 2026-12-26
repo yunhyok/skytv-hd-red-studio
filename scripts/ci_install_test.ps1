@@ -25,6 +25,7 @@ function Fail([string]$msg) {
 function Note([string]$msg) { Write-Host "::notice title=Install test ($Mode)::$msg" }
 function Run-Wait([string]$file, [string[]]$argList, [int]$timeoutSec = 600) {
     $p = Start-Process -FilePath $file -ArgumentList $argList -PassThru
+    $null = $p.Handle   # without this ExitCode stays empty after the process has ended
     if (-not $p.WaitForExit($timeoutSec * 1000)) {
         try { $p.Kill() } catch { }
         return -999
@@ -85,9 +86,11 @@ if (-not (Test-Path -LiteralPath $uninstaller)) { Fail 'unins000.exe is missing'
 # ---- running copy: single instance + installer/uninstaller refuse to touch it ----------------
 if ($Mode -eq 'CurrentUser') {
     $app = Start-Process -FilePath $exe -PassThru
+    $null = $app.Handle
     Start-Sleep -Seconds 10
     if ($app.HasExited) { Fail "the program exited by itself right after start (exit code $($app.ExitCode))" }
     $second = Start-Process -FilePath $exe -PassThru
+    $null = $second.Handle
     if (-not $second.WaitForExit(30000)) {
         try { $second.Kill() } catch { }
         try { $app.Kill() } catch { }

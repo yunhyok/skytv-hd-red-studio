@@ -486,7 +486,11 @@ class SettingsDialog(BaseDarkDialog):
         self.spn_cc_y = QSpinBox(); self.spn_cc_y.setRange(-300, 300); self.spn_cc_y.setValue(s.caption_offset_y); self.spn_cc_y.setSuffix(" px")
         self.spn_cc_bg = QSpinBox(); self.spn_cc_bg.setRange(0, 255); self.spn_cc_bg.setValue(s.caption_bg_opacity)
         self.cmb_snap = QComboBox(); self.cmb_snap.addItems(["png", "jpg"]); self.cmb_snap.setCurrentText(s.snapshot_format)
-        self.chk_tray = QCheckBox("창 닫기 시 예약 녹화가 있으면 시스템 트레이로 최소화")
+        self.chk_tray = QCheckBox("예약 녹화가 남아 있으면 창을 닫아도 트레이에서 대기 (TV 수신은 중지)")
+        self.chk_tray.setToolTip(
+            "녹화 중에 창을 닫으면 이 설정과 관계없이 화면·소리 없이(스텔스) 계속 녹화합니다.\n"
+            "녹화를 끝내고 프로그램을 종료하려면 트레이 메뉴의 '완전 종료'를 선택하십시오."
+        )
         self.chk_tray.setChecked(s.minimize_to_tray)
 
         f_cc.addRow("자막 글꼴 크기:", self.spn_cc_font)

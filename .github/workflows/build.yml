@@ -63,7 +63,7 @@ jobs:
         shell: pwsh
         run: |
           for ($i = 1; $i -le 5; $i++) {
-            python -m pytest -p no:cacheprovider tests/test_gui_smoke.py tests/test_engine.py
+            python -m pytest -p no:cacheprovider tests/test_gui_smoke.py tests/test_gui_background.py tests/test_gui_guide.py tests/test_gui_layout.py tests/test_engine.py
             if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Stability::run $i of 5 failed (exit code $LASTEXITCODE)"; exit 1 }
           }
           Write-Host "::notice title=Stability::GUI and engine tests passed five more times in a row"

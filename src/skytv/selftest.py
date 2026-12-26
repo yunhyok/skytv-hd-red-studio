@@ -298,6 +298,57 @@ def run_selftest(argv: List[str]) -> int:
                 if not (applied.get("left") not in ("", "[]") and applied.get("right") not in ("", "[]")):
                     d["error"] = "dual-mono filter was not applied"
                     return False
+            # Layout with this PC's real fonts: the splitter must be able to hand width to the side
+            # panel (in v1.1.0 the one-row control bar left the video pane no room to shrink).
+            sizes = win.splitter.sizes()
+            bar_height = win.ctrl_bar.height()
+            left_min = win.splitter.widget(0).minimumSizeHint().width()
+            win.splitter.setSizes([left_min, sum(sizes) - left_min])
+            _wait(lambda: False, 0.3, pump)
+            narrow = win.splitter.sizes()
+            d["layout"] = {
+                "window": [win.width(), win.height()],
+                "splitter_default": sizes,
+                "splitter_narrowest_video": narrow,
+                "control_bar_one_row_width": win.ctrl_bar.sizeHint().width(),
+                "control_bar_height_default_and_narrow": [bar_height, win.ctrl_bar.height()],
+            }
+            win.splitter.setSizes(sizes)
+            if len(sizes) != 2 or len(narrow) != 2 or narrow[1] <= sizes[1]:
+                d["error"] = "the splitter cannot give width to the side panel"
+                return False
+
+            # Closing the window while a schedule is pending: the app stays (tray), the player stops,
+            # and opening the window again brings it back.
+            from datetime import datetime, timedelta
+
+            from PySide6.QtWidgets import QSystemTrayIcon
+
+            from .scheduler import RecordingSchedule
+
+            start = (datetime.now() + timedelta(hours=6)).replace(microsecond=0)
+            job = RecordingSchedule(
+                title="selftest", channel_key=seed.channels[0].key, channel_label="6-1",
+                start_iso=start.isoformat(), end_iso=(start + timedelta(minutes=30)).isoformat(),
+            )
+            win.scheduler.add_schedule(job)
+            win.close()
+            tray = {
+                "tray_available": bool(QSystemTrayIcon.isSystemTrayAvailable()),
+                "hidden": not win.isVisible(),
+                "still_running": not win._cleaned_up,
+                "player_idle": _wait(lambda: bool(win.mpv.idle_active), 5.0, pump),
+            }
+            win._restore_from_tray()
+            _wait(lambda: False, 0.5, pump)
+            tray["visible_again"] = bool(win.isVisible())
+            tray["status_after_reopen"] = win.lbl_st_mode.text()
+            d["closed_to_tray"] = tray
+            win.scheduler.remove_schedule(job.id)
+            if not (tray["hidden"] and tray["still_running"] and tray["player_idle"] and tray["visible_again"]):
+                d["error"] = "closing to the tray did not stop the player or the window did not come back"
+                return False
+
             win._quitting = True
             win.close()
             _wait(lambda: False, 0.5, pump)

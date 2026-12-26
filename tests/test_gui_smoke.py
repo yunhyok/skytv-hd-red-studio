@@ -2,72 +2,12 @@
 from __future__ import annotations
 
 import os
-import sys
 import time
 
-import pytest
-
 from conftest import SAMPLE_TS, needs_libmpv
+from guihelpers import pump
 
 pytestmark = needs_libmpv
-
-FAKE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_daemon.py")
-
-
-@pytest.fixture
-def app():
-    from PySide6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
-def pump(app, seconds: float, until=None) -> bool:
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        app.processEvents()
-        if until is not None and until():
-            return True
-        time.sleep(0.01)
-    return until is None
-
-
-def seed_channels(*phys):
-    from skytv.psip import AudioTrackInfo, VirtualChannel
-    from skytv.storage import StorageManager
-
-    st = StorageManager()
-    st.channels = [
-        VirtualChannel(
-            input_type="air", phys_channel=p, major=p, minor=1, name=f"CH{p}", program_number=1,
-            source_id=1, video_pid=0x11, pcr_pid=0x11, audio_tracks=[AudioTrackInfo(pid=0x14)],
-        )
-        for p in phys
-    ]
-    st.save_channels()
-    return st.channels
-
-
-@pytest.fixture
-def window(app, monkeypatch, tmp_path):
-    import skytv.engine as engine_mod
-    from skytv.main_window import MainWindow
-
-    monkeypatch.setenv("FAKE_DAEMON_LOG", str(tmp_path / "daemon.log"))
-    created = []
-
-    def make(mode: str = "ok", channels=(14, 15)):
-        monkeypatch.setattr(engine_mod, "get_daemon_command", lambda: [sys.executable, FAKE, mode])
-        seed_channels(*channels)
-        win = MainWindow()
-        created.append(win)
-        win.show()
-        return win
-
-    yield make
-    for win in created:
-        win._quitting = True
-        win.close()
-    pump(app, 0.1)
 
 
 def test_window_starts_and_reports_a_missing_tuner_instead_of_freezing(app, window):

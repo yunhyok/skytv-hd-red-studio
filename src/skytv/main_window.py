@@ -28,6 +28,7 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -54,6 +55,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __app_name__, __version__
+from .flowlayout import FlowLayout
 from .dialogs import (
     ChannelEditDialog,
     ChannelScanDialog,
@@ -87,6 +89,12 @@ def _prepare_libmpv_path() -> None:
             break
 
 
+# Narrowest video pane the splitter allows (16:9). The control bar wraps below it instead of
+# forcing its one-row width on the pane, which used to pin the splitter handle in place.
+VIDEO_MIN_WIDTH = 400
+WATCHED_ROW_COLOR = "#2c4a34"   # channel being received; deliberately not the selection colour
+
+
 class VideoViewport(QWidget):
     double_clicked = Signal()
     right_clicked = Signal(QPoint)
@@ -97,7 +105,7 @@ class VideoViewport(QWidget):
         self.setAttribute(Qt.WA_DontCreateNativeAncestors)
         self.setAttribute(Qt.WA_NativeWindow)
         self.setStyleSheet("background-color: #000000;")
-        self.setMinimumSize(480, 270)
+        self.setMinimumSize(VIDEO_MIN_WIDTH, VIDEO_MIN_WIDTH * 9 // 16)
         self.setFocusPolicy(Qt.StrongFocus)
 
     def mouseDoubleClickEvent(self, event) -> None:
@@ -244,6 +252,11 @@ class MainWindow(QMainWindow):
         self._pending_power_action = ""    # post action waiting for a remux to finish
         self._power_wait_ticks = 0
         self._timeshift_full_notified = False
+        # True while the window is closed to the tray: nothing is shown or played, and the tuner
+        # runs only for a recording.
+        self._background = False
+        self._epg_channel_key = ""         # channel whose guide the EPG tab shows
+        self._epg_next_change = 0           # unix time at which the listed programmes change
 
         # Signals from background threads
         self.sig_caption.connect(self._on_caption_ui)
@@ -285,6 +298,15 @@ class MainWindow(QMainWindow):
         self._ui_timer = QTimer(self)
         self._ui_timer.timeout.connect(self._tick_ui)
         self._ui_timer.start(500)
+        # EIT/ETT sections arrive in bursts after a channel change: rebuild the guide once per burst.
+        self._epg_refresh_timer = QTimer(self)
+        self._epg_refresh_timer.setSingleShot(True)
+        self._epg_refresh_timer.setInterval(400)
+        self._epg_refresh_timer.timeout.connect(self.refresh_epg_table)
+        self._splitter_save_timer = QTimer(self)
+        self._splitter_save_timer.setSingleShot(True)
+        self._splitter_save_timer.setInterval(800)
+        self._splitter_save_timer.timeout.connect(self.storage.save_settings)
 
         self.refresh_channel_table()
         self.refresh_schedule_table()
@@ -308,6 +330,8 @@ class MainWindow(QMainWindow):
         root_lay.setSpacing(6)
 
         self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setHandleWidth(7)
+        self.splitter.setChildrenCollapsible(False)   # the side panel has its own fold button
         root_lay.addWidget(self.splitter, 1)
 
         # Left: Video Viewport + Playback/Timeshift Bar + Main Control Bar
@@ -357,10 +381,11 @@ class MainWindow(QMainWindow):
         self.btn_return_live.clicked.connect(self._return_to_live_tv)
 
         # Control Bar
+        # Wraps onto further rows when the video pane is narrowed with the splitter.
         self.ctrl_bar = QFrame(); self.ctrl_bar.setObjectName("PanelCard")
-        ctrl_lay = QHBoxLayout(self.ctrl_bar)
+        ctrl_lay = FlowLayout(self.ctrl_bar, h_spacing=6, v_spacing=6)
         ctrl_lay.setContentsMargins(8, 6, 8, 6)
-        ctrl_lay.setSpacing(6)
+        ctrl_lay.setMinimumRowWidth(VIDEO_MIN_WIDTH - 16)
 
         self.btn_ch_prev = QPushButton("▲ 이전채널")
         self.btn_ch_next = QPushButton("▼ 다음채널")
@@ -407,7 +432,14 @@ class MainWindow(QMainWindow):
         ):
             ctrl_lay.addWidget(w)
         ctrl_lay.addStretch()
-        for w in (self.btn_mute, self.sld_vol, self.lbl_vol, self.btn_driver, self.btn_settings, self.btn_toggle_dock):
+        # The volume controls wrap as one unit (mute button, slider and percentage belong together).
+        vol_box = QWidget()
+        vol_lay = QHBoxLayout(vol_box)
+        vol_lay.setContentsMargins(0, 0, 0, 0)
+        vol_lay.setSpacing(6)
+        for w in (self.btn_mute, self.sld_vol, self.lbl_vol):
+            vol_lay.addWidget(w)
+        for w in (vol_box, self.btn_driver, self.btn_settings, self.btn_toggle_dock):
             ctrl_lay.addWidget(w)
         left_lay.addWidget(self.ctrl_bar)
 
@@ -437,6 +469,9 @@ class MainWindow(QMainWindow):
         self.splitter.addWidget(self.side_tabs)
         self.splitter.setStretchFactor(0, 3)
         self.splitter.setStretchFactor(1, 1)
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
+        self.side_tabs.currentChanged.connect(self._on_side_tab_changed)
+        self._side_width_applied = False
 
         # Status Bar
         sb = self.statusBar()
@@ -468,6 +503,7 @@ class MainWindow(QMainWindow):
         self.tbl_channels.setHorizontalHeaderLabels(["★", "채널", "방송국명", "음성/RF"])
         self.tbl_channels.setAlternatingRowColors(True)
         self.tbl_channels.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_channels.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tbl_channels.setEditTriggers(QTableWidget.NoEditTriggers)
         self.tbl_channels.verticalHeader().setVisible(False)
         hdr = self.tbl_channels.horizontalHeader()
@@ -514,6 +550,7 @@ class MainWindow(QMainWindow):
         self.tbl_epg.setHorizontalHeaderLabels(["시간", "프로그램명", "방송정보"])
         self.tbl_epg.setAlternatingRowColors(True)
         self.tbl_epg.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_epg.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tbl_epg.setEditTriggers(QTableWidget.NoEditTriggers)
         self.tbl_epg.verticalHeader().setVisible(False)
         hdr = self.tbl_epg.horizontalHeader()
@@ -546,6 +583,7 @@ class MainWindow(QMainWindow):
         self.tbl_sched.setHorizontalHeaderLabels(["상태", "시각/반복", "채널", "제목/동작"])
         self.tbl_sched.setAlternatingRowColors(True)
         self.tbl_sched.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_sched.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tbl_sched.setEditTriggers(QTableWidget.NoEditTriggers)
         self.tbl_sched.verticalHeader().setVisible(False)
         hdr = self.tbl_sched.horizontalHeader()
@@ -583,6 +621,7 @@ class MainWindow(QMainWindow):
         self.tbl_recs.setHorizontalHeaderLabels(["녹화 파일명", "크기", "일시"])
         self.tbl_recs.setAlternatingRowColors(True)
         self.tbl_recs.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_recs.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tbl_recs.setEditTriggers(QTableWidget.NoEditTriggers)
         self.tbl_recs.verticalHeader().setVisible(False)
         hdr = self.tbl_recs.horizontalHeader()
@@ -674,6 +713,88 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.activateWindow()
         self._sync_osd_geometry()
+        if self._background:
+            self._leave_background()
+
+    # --- Closed to the tray: nobody is watching ---
+    def _stay_in_tray_on_close(self) -> bool:
+        if self.engine.is_recording:
+            return True  # only "완전 종료" in the tray menu ends a recording
+        # Only schedules that can still run keep the app in the tray (expired ones do not).
+        return self.storage.settings.minimize_to_tray and self.scheduler.has_pending()
+
+    def _enter_background(self) -> None:
+        """The window was closed but the app stays in the tray: stop showing and playing TV."""
+        self._background = True
+        self._osd_commit_timer.stop()
+        self._pending_osd_idx = None
+        self._exit_fullscreen_if_needed()
+        self.hide()
+        self.osd.hide()
+        self._stop_viewing()
+        if self.engine.is_recording:
+            # The recording goes on without picture and sound until the window is opened again.
+            self.engine.recording_stealth = True
+            self.lbl_st_mode.setText(f"[스텔스 녹화중] {os.path.basename(self.engine.recording_path)}")
+            msg = (
+                "녹화는 화면과 소리 없이(스텔스) 계속됩니다.\n"
+                "창을 다시 열면 방송 화면으로 돌아오고, 녹화를 끝내려면 트레이 메뉴의 '완전 종료'를 선택하십시오."
+            )
+        else:
+            self._stop_stream()
+            msg = "TV 수신을 멈추고, 예약 녹화 대기를 위해 시스템 트레이에서 계속 실행됩니다."
+        self.tray.showMessage(__app_name__, msg, QSystemTrayIcon.Information, 3500)
+
+    def _leave_background(self) -> None:
+        """The window is open again: back to normal live viewing (a running recording continues)."""
+        self._background = False
+        ch = self.engine.current_channel
+        if self.engine.is_recording and ch is not None:
+            self.engine.recording_stealth = False
+            self._show_live_picture(ch)
+            self.osd.show_banner("실시간 방송 화면 복귀", "녹화는 계속됩니다", ms=3000)
+            return
+        if ch is None:
+            last_key = self.storage.settings.last_channel_key
+            chs = self.storage.channels
+            ch = next((c for c in chs if c.key == last_key), chs[0] if chs else None)
+        if ch is not None:
+            self.tune_to_channel(ch)  # restarts the tuner that was released on close
+        else:
+            self.lbl_st_mode.setText("등록된 채널 없음 — 우측 [채널] 탭에서 '자동 검색'을 실행하십시오.")
+
+    def _stop_viewing(self) -> None:
+        """Stop whatever the player shows: live picture, timeshift or a recorded file."""
+        had_timeshift = self.engine.timeshift_active
+        if had_timeshift:
+            self.engine.stop_timeshift()
+        self.btn_timeshift.setText("⏪ 타임시프트")
+        self._timeshift_full_notified = False
+        self.file_playback_mode = False
+        self.playing_file_path = ""
+        self.seek_panel.setVisible(False)
+        self.osd.set_caption("")
+        try:
+            self.mpv.command("stop")
+        except Exception:
+            pass
+        if had_timeshift:
+            # The buffer file can be several GB; remove it once the player has let go of it.
+            QTimer.singleShot(1500, self.engine.cleanup_timeshift_file)
+
+    def _stop_stream(self) -> None:
+        """Release the tuner: nothing is watched or recorded. The channel stays remembered."""
+        self.engine.stop_daemon()
+        self.lbl_st_mode.setText("창 닫힘 — TV 수신 중지 (트레이에서 대기 중)")
+        self.lbl_st_sig.setText("수신 중지")
+        self.lbl_st_sig.setStyleSheet("")
+        self.lbl_st_av.setText("해상도/음성: -")
+
+    def _show_live_picture(self, ch: VirtualChannel) -> None:
+        self.mpv.play(self.engine.live_url)
+        self.mpv.pause = False
+        self.mpv.speed = 1.0
+        self.lbl_st_mode.setText(f"DTV 실시간 | {ch.channel_number_str} {ch.name} (RF {ch.phys_channel})")
 
     def _quit_app(self) -> None:
         self._quitting = True
@@ -689,6 +810,30 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         apply_dark_titlebar(self)
         QTimer.singleShot(50, self._sync_osd_geometry)
+        if not self._side_width_applied:
+            self._side_width_applied = True
+            QTimer.singleShot(0, self._apply_saved_side_width)
+
+    def _apply_saved_side_width(self) -> None:
+        want = self.storage.settings.side_panel_width
+        sizes = self.splitter.sizes()
+        if want <= 0 or len(sizes) != 2 or not self.side_tabs.isVisible():
+            return
+        total = sum(sizes)
+        left_min = self.splitter.widget(0).minimumSizeHint().width()
+        side = max(self.side_tabs.minimumWidth(), min(want, total - left_min))
+        if total - side >= left_min:
+            self.splitter.setSizes([total - side, side])
+
+    def _on_splitter_moved(self, pos: int, index: int) -> None:
+        self._sync_osd_geometry()
+        if self.side_tabs.isVisible() and not self.isFullScreen():
+            self.storage.settings.side_panel_width = self.splitter.sizes()[1]
+            self._splitter_save_timer.start()
+
+    def _on_side_tab_changed(self, index: int) -> None:
+        if index == 1:
+            self.refresh_epg_table()   # the "now" row and the list are computed when it is filled
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
@@ -718,22 +863,11 @@ class MainWindow(QMainWindow):
             self.osd.show()
 
     def closeEvent(self, event) -> None:
-        # Only schedules that can still run keep the app in the tray (expired ones do not).
-        has_active_sched = self.scheduler.has_pending()
-        if (
-            not self._quitting
-            and self.storage.settings.minimize_to_tray
-            and (self.engine.is_recording or has_active_sched)
-        ):
+        if not self._quitting and not self._cleaned_up and self._stay_in_tray_on_close():
+            # Closing the window means "not watching": the picture, the sound and (unless a
+            # recording needs it) the tuner stop, and the app waits in the tray.
             event.ignore()
-            self.hide()
-            self.osd.hide()
-            self.tray.showMessage(
-                __app_name__,
-                "녹화 또는 예약 녹화 대기를 위해 시스템 트레이에서 계속 실행됩니다.",
-                QSystemTrayIcon.Information,
-                2500,
-            )
+            self._enter_background()
             return
 
         self._final_cleanup()
@@ -745,6 +879,10 @@ class MainWindow(QMainWindow):
             return
         self._cleaned_up = True
         self._ui_timer.stop()
+        self._epg_refresh_timer.stop()
+        if self._splitter_save_timer.isActive():
+            self._splitter_save_timer.stop()
+            self.storage.save_settings()
         if hasattr(self, "osd"):
             self.osd.close()
         self.scheduler.shutdown()
@@ -787,7 +925,7 @@ class MainWindow(QMainWindow):
 
     def _auto_tune_startup(self) -> None:
         self._sync_osd_geometry()
-        if self._cleaned_up or self.engine.current_channel is not None:
+        if self._cleaned_up or self._background or self.engine.current_channel is not None:
             return
         if not self.storage.channels:
             self.lbl_st_mode.setText("등록된 채널 없음 — 우측 [채널] 탭에서 '자동 검색'을 실행하십시오.")
@@ -798,6 +936,7 @@ class MainWindow(QMainWindow):
 
     def tune_to_channel(self, ch: VirtualChannel, stealth: bool = False) -> bool:
         """Switch to a live channel. Returns False when refused (recording) or the tuner failed."""
+        stealth = stealth or self._background  # nothing is shown while the window is closed
         cur = self.engine.current_channel
         if self.engine.is_recording and cur is not None and cur.key != ch.key:
             # One tuner: changing the channel would silently put another programme into the
@@ -828,10 +967,7 @@ class MainWindow(QMainWindow):
             self.mpv.command("stop")
             self.lbl_st_mode.setText(f"[스텔스 대기] {ch.channel_number_str} {ch.name}")
         else:
-            self.mpv.play(url)
-            self.mpv.pause = False
-            self.mpv.speed = 1.0
-            self.lbl_st_mode.setText(f"DTV 실시간 | {ch.channel_number_str} {ch.name} (RF {ch.phys_channel})")
+            self._show_live_picture(ch)
 
         cur_ev, _ = self.engine.current_and_next_epg(ch)
         sub_txt = f"현재 방송: {cur_ev.title}" if cur_ev else f"물리채널 {ch.phys_channel} ({ch.input_type.upper()})"
@@ -1017,6 +1153,8 @@ class MainWindow(QMainWindow):
             was_stealth = self.engine.recording_stealth
             rec_path, subs = self.engine.stop_recording()
             self._after_recording_stopped(rec_path, subs, was_stealth=was_stealth)
+        elif self._background:
+            self._start_recording_in_background()
         else:
             if not self.engine.current_channel:
                 QMessageBox.information(self, "녹화", "먼저 TV 채널을 수신하십시오.")
@@ -1030,8 +1168,34 @@ class MainWindow(QMainWindow):
             self._update_rec_button_style(True)
             self.osd.show_banner("● 실시간 무손실 녹화 시작", os.path.basename(path), ms=3000)
 
-    def _after_recording_stopped(self, rec_path: str, subs: list, was_stealth: bool = False, note: str = "") -> None:
-        """Bring every recording-related control back in line after a recording ended (any cause)."""
+    def _start_recording_in_background(self) -> None:
+        """Tray menu "녹화 시작" while the window is closed: record without picture and sound."""
+        ch = self.engine.current_channel
+        if ch is None:
+            last_key = self.storage.settings.last_channel_key
+            ch = next((c for c in self.storage.channels if c.key == last_key), None)
+        if ch is None:
+            self.tray.showMessage(__app_name__, "녹화할 채널이 없습니다. 창을 열어 채널을 먼저 수신하십시오.", QSystemTrayIcon.Warning, 4000)
+            return
+        if not self.tune_to_channel(ch):   # the tuner was released when the window was closed
+            self.tray.showMessage(__app_name__, "TV 카드를 열 수 없어 녹화를 시작하지 못했습니다.", QSystemTrayIcon.Warning, 5000)
+            return
+        path = self.engine.start_recording(stealth=True)
+        if not path:
+            self._stop_stream()
+            self.tray.showMessage(__app_name__, "녹화 파일을 만들 수 없습니다 (저장 폴더/디스크 공간 확인).", QSystemTrayIcon.Warning, 5000)
+            return
+        self._update_rec_button_style(True)
+        self.lbl_st_mode.setText(f"[스텔스 녹화중] {os.path.basename(path)}")
+        self.tray.showMessage(__app_name__, f"스텔스 녹화 시작: {os.path.basename(path)}", QSystemTrayIcon.Information, 3500)
+
+    def _after_recording_stopped(
+        self, rec_path: str, subs: list, was_stealth: bool = False, note: str = "", handover: bool = False
+    ) -> None:
+        """
+        Bring every recording-related control back in line after a recording ended (any cause).
+        handover: another job tunes right away, so neither the picture nor the tuner is touched.
+        """
         self._update_rec_button_style(False)
         self.refresh_recordings_table()
         if rec_path:
@@ -1039,12 +1203,17 @@ class MainWindow(QMainWindow):
             self.osd.show_banner(note or "녹화 저장 완료", os.path.basename(rec_path) + sub_note, ms=3500)
         else:
             self.osd.show_banner("녹화된 데이터 없음", note or "수신된 방송 데이터가 없어 파일을 만들지 않았습니다.", ms=4000)
+        if handover or self._cleaned_up:
+            return
+        if self._background:
+            # Nobody is watching and nothing is recorded any more: release the tuner.
+            if not self.engine.is_recording:
+                self._stop_stream()
+            return
         ch = self.engine.current_channel
-        if was_stealth and ch is not None and not self.file_playback_mode and not self._cleaned_up:
+        if was_stealth and ch is not None and not self.file_playback_mode:
             # Stealth recording stopped the picture; show live TV again.
-            self.mpv.play(self.engine.live_url)
-            self.mpv.pause = False
-            self.lbl_st_mode.setText(f"DTV 실시간 | {ch.channel_number_str} {ch.name} (RF {ch.phys_channel})")
+            self._show_live_picture(ch)
 
     def _prompt_timed_recording(self) -> None:
         if not self.engine.current_channel:
@@ -1159,7 +1328,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(40, self._sync_osd_geometry)
 
     def _populate_file_audio_tracks(self) -> None:
-        if not self.file_playback_mode:
+        if not self.file_playback_mode or self._cleaned_up:   # runs 600 ms after play: the app may be gone
             return
         self.cmb_audio_track.blockSignals(True)
         self.cmb_audio_track.clear()
@@ -1327,29 +1496,61 @@ class MainWindow(QMainWindow):
                 pass
 
     # --- Channels Tab Actions ---
-    def refresh_channel_table(self) -> None:
+    def refresh_channel_table(self, *_args, select_key: Optional[str] = None) -> None:
+        """
+        Rebuild the list. The selected row follows its channel (not its row number) through
+        filtering and rediscovery; select_key moves the selection to that channel instead.
+        Nothing here counts as the user picking a row, so no selection signal is emitted.
+        """
         chs = self._visible_channels()
-        self.tbl_channels.setRowCount(len(chs))
+        if select_key is None:
+            sel = self._selected_channel()
+            select_key = sel.key if sel else ""
         cur_key = self.engine.current_channel.key if self.engine.current_channel else ""
-        for r, c in enumerate(chs):
-            it_fav = QTableWidgetItem("★" if c.favorite else "☆")
-            it_fav.setTextAlignment(Qt.AlignCenter)
-            if c.favorite:
-                it_fav.setForeground(QColor("#8fc1ff"))
-            it_num = QTableWidgetItem(c.channel_number_str)
-            it_num.setData(Qt.UserRole, c.key)
-            it_name = QTableWidgetItem(c.name)
-            aud_cnt = len(c.audio_tracks)
-            aud_tag = f"{aud_cnt}음성" if aud_cnt > 1 else "1음성"
-            it_rf = QTableWidgetItem(f"RF {c.phys_channel} ({aud_tag})")
+        tbl = self.tbl_channels
+        blocked = tbl.blockSignals(True)
+        try:
+            tbl.setRowCount(len(chs))
+            sel_row = -1
+            for r, c in enumerate(chs):
+                watched = c.key == cur_key
+                it_fav = QTableWidgetItem("★" if c.favorite else "☆")
+                it_fav.setTextAlignment(Qt.AlignCenter)
+                if c.favorite:
+                    it_fav.setForeground(QColor("#8fc1ff"))
+                it_num = QTableWidgetItem(c.channel_number_str)
+                it_num.setData(Qt.UserRole, c.key)
+                it_name = QTableWidgetItem(c.name)
+                aud_cnt = len(c.audio_tracks)
+                aud_tag = f"{aud_cnt}음성" if aud_cnt > 1 else "1음성"
+                it_rf = QTableWidgetItem(f"RF {c.phys_channel} ({aud_tag})")
 
-            for col, it in enumerate((it_fav, it_num, it_name, it_rf)):
-                if c.key == cur_key:
-                    it.setBackground(QColor("#345d8c"))
-                self.tbl_channels.setItem(r, col, it)
+                for col, it in enumerate((it_fav, it_num, it_name, it_rf)):
+                    if watched:
+                        # Not the selection colour: a watched row and a selected row used to look
+                        # the same, as if two channels were selected.
+                        it.setBackground(QColor(WATCHED_ROW_COLOR))
+                        font = it.font()
+                        font.setBold(True)
+                        it.setFont(font)
+                        it.setToolTip("시청 중인 채널")
+                    tbl.setItem(r, col, it)
+                if c.key == select_key:
+                    sel_row = r
+            if sel_row >= 0:
+                tbl.selectRow(sel_row)
+            else:
+                tbl.clearSelection()
+                tbl.setCurrentItem(None)
+        finally:
+            tbl.blockSignals(blocked)
 
     def _highlight_active_channel_row(self, ch: VirtualChannel) -> None:
-        self.refresh_channel_table()
+        """After a channel change (any way: list, keys, buttons, schedule) the list selects that channel."""
+        self.refresh_channel_table(select_key=ch.key)
+        row = self.tbl_channels.currentRow()
+        if row >= 0:
+            self.tbl_channels.scrollToItem(self.tbl_channels.item(row, 1))
 
     def _selected_channel(self) -> Optional[VirtualChannel]:
         row = self.tbl_channels.currentRow()
@@ -1439,36 +1640,89 @@ class MainWindow(QMainWindow):
         self.refresh_channel_table()
 
     # --- EPG Tab Actions ---
+    def _epg_target(self) -> Optional[VirtualChannel]:
+        """The one channel the guide shows: the watched channel, or a row the user picked since."""
+        key = self._epg_channel_key
+        if key:
+            ch = next((c for c in self.storage.channels if c.key == key), None)
+            if ch is not None:
+                return ch
+        return self.engine.current_channel
+
     def refresh_epg_table(self, ch: Optional[VirtualChannel] = None) -> None:
-        target = ch or self._selected_channel() or self.engine.current_channel
+        """
+        Fill the guide for one channel. `ch` switches the guide to that channel (a channel change
+        or a row the user picked); without it the channel shown stays the same, so EIT updates and
+        timers can never swap in another channel's programmes.
+        """
+        if ch is not None:
+            self._epg_channel_key = ch.key
+        target = self._epg_target()
+        tbl = self.tbl_epg
         if not target:
-            self.tbl_epg.setRowCount(0)
+            tbl.setRowCount(0)
+            self._epg_next_change = 0
             return
-        self.lbl_epg_ch.setText(f"[{target.channel_number_str} {target.name}] 실시간 방송 편성표")
-        events = self.engine.epg_events_for(target)  # per physical mux, not by source_id alone
+        now_ts = int(time.time())
+        # Programmes that are over are of no use in a live guide (per physical mux, not by source_id alone).
+        all_events = [e for e in self.engine.epg_events_for(target) if e.end_unix > now_ts]
+        events = all_events
         q = self.edt_epg_search.text().strip().lower()
         if q:
             events = [e for e in events if q in e.title.lower() or q in e.description.lower()]
 
-        now_ts = int(time.time())
-        self.tbl_epg.setRowCount(len(events))
-        for r, ev in enumerate(events):
-            st = datetime.fromtimestamp(ev.start_unix)
-            et = datetime.fromtimestamp(ev.end_unix)
-            t_str = f"{st.strftime('%m/%d %H:%M')}~{et.strftime('%H:%M')}"
-            it_time = QTableWidgetItem(t_str)
-            it_time.setData(Qt.UserRole, (target.key, ev.event_id, ev.source_id))
-            it_title = QTableWidgetItem(ev.title)
-            badges_str = " ".join(f"[{b}]" for b in ev.badges)
-            if ev.rating:
-                badges_str = f"{ev.rating} {badges_str}".strip()
-            it_info = QTableWidgetItem(badges_str)
+        cur = self.engine.current_channel
+        head = f"[{target.channel_number_str} {target.name}]"
+        if cur is not None and cur.key == target.key:
+            text = f"{head} 시청 중인 채널의 편성표"
+        else:
+            text = f"{head} 편성표 — 목록에서 선택한 채널 (시청 중 아님)"
+        if not all_events:
+            text += " · 수신된 편성 정보 없음"
+        self.lbl_epg_ch.setText(text)
 
-            is_now = ev.start_unix <= now_ts < ev.end_unix
-            for col, it in enumerate((it_time, it_title, it_info)):
-                if is_now:
-                    it.setBackground(QColor("#2c4a34"))
-                self.tbl_epg.setItem(r, col, it)
+        # The next moment a programme starts or ends: the list is rebuilt then (see _tick_ui).
+        changes = [e.start_unix if e.start_unix > now_ts else e.end_unix for e in all_events]
+        self._epg_next_change = min(changes) if changes else 0
+
+        sel_id = None
+        row = tbl.currentRow()
+        if row >= 0 and tbl.item(row, 0) is not None:
+            sel_key, sel_ev, _ = tbl.item(row, 0).data(Qt.UserRole)
+            if sel_key == target.key:
+                sel_id = sel_ev
+
+        blocked = tbl.blockSignals(True)
+        try:
+            tbl.setRowCount(len(events))
+            sel_row = -1
+            for r, ev in enumerate(events):
+                st = datetime.fromtimestamp(ev.start_unix)
+                et = datetime.fromtimestamp(ev.end_unix)
+                t_str = f"{st.strftime('%m/%d %H:%M')}~{et.strftime('%H:%M')}"
+                it_time = QTableWidgetItem(t_str)
+                it_time.setData(Qt.UserRole, (target.key, ev.event_id, ev.source_id))
+                it_title = QTableWidgetItem(ev.title)
+                badges_str = " ".join(f"[{b}]" for b in ev.badges)
+                if ev.rating:
+                    badges_str = f"{ev.rating} {badges_str}".strip()
+                it_info = QTableWidgetItem(badges_str)
+
+                is_now = ev.start_unix <= now_ts < ev.end_unix
+                for col, it in enumerate((it_time, it_title, it_info)):
+                    if is_now:
+                        it.setBackground(QColor("#2c4a34"))
+                    tbl.setItem(r, col, it)
+                if ev.event_id == sel_id:
+                    sel_row = r
+            if sel_row >= 0:
+                tbl.selectRow(sel_row)     # the programme the user had selected stays selected
+            else:
+                tbl.clearSelection()
+                tbl.setCurrentItem(None)
+        finally:
+            tbl.blockSignals(blocked)
+        self._on_epg_row_selected()        # description pane follows (an ETT text may have arrived)
 
     def _selected_epg_event(self) -> tuple[Optional[VirtualChannel], Optional[EpgEvent]]:
         row = self.tbl_epg.currentRow()
@@ -1491,7 +1745,9 @@ class MainWindow(QMainWindow):
         et = datetime.fromtimestamp(ev.end_unix).strftime("%H:%M")
         badges = " ".join(f"[{b}]" for b in ev.badges)
         desc = ev.description or "(상세 ETT 설명이 아직 수신되지 않았거나 방송사에서 송출하지 않는 프로그램입니다.)"
-        self.txt_epg_desc.setPlainText(f"{ev.title} {badges}\n방영 시각: {st} ~ {et} ({ev.duration_sec // 60}분)\n\n{desc}")
+        text = f"{ev.title} {badges}\n방영 시각: {st} ~ {et} ({ev.duration_sec // 60}분)\n\n{desc}"
+        if self.txt_epg_desc.toPlainText() != text:   # a refresh must not reset the reader's scroll position
+            self.txt_epg_desc.setPlainText(text)
 
     def _schedule_from_selected_epg(self) -> None:
         ch, ev = self._selected_epg_event()
@@ -1653,7 +1909,12 @@ class MainWindow(QMainWindow):
     # --- Background Callbacks (Main Qt Thread) ---
     def _on_caption_ui(self, text: str, service: int) -> None:
         # Live captions belong to the live picture only (not to a file or the delayed timeshift).
-        if not self.file_playback_mode and not self.engine.timeshift_active:
+        if (
+            not self.file_playback_mode
+            and not self.engine.timeshift_active
+            and not self.engine.recording_stealth
+            and not self._background
+        ):
             self.osd.set_caption(text)
 
     def _on_channels_discovered_ui(self, chs: object) -> None:
@@ -1665,10 +1926,17 @@ class MainWindow(QMainWindow):
                 self.cmb_audio_track.setCurrentIndex(prev_idx)
 
     def _on_epg_updated_ui(self, source_id: int) -> None:
-        if self.side_tabs.currentIndex() == 1:
-            self.refresh_epg_table()
+        # Kept current whichever tab is open (it used to be refreshed only while the EPG tab was
+        # in front, so the tab showed a stale list when it was opened later).
+        target = self._epg_target()
+        if target is None or target.source_id != source_id:
+            return
+        if not self._epg_refresh_timer.isActive():
+            self._epg_refresh_timer.start()
 
     def _on_signal_ui(self, sig: dict) -> None:
+        if not self.engine.daemon_running:
+            return  # a report that was still queued when the tuner was released
         locked = sig.get("locked", False)
         qual = sig.get("quality", 0)
         if locked:
@@ -1700,19 +1968,34 @@ class MainWindow(QMainWindow):
             # A scheduled job takes the single tuner over from a manual recording.
             was_stealth = self.engine.recording_stealth
             rec_path, subs = self.engine.stop_recording()
-            self._after_recording_stopped(rec_path, subs, was_stealth=was_stealth, note="예약 시작으로 녹화 종료")
-        stealth = job.mode == "stealth"
+            self._after_recording_stopped(
+                rec_path, subs, was_stealth=was_stealth, note="예약 시작으로 녹화 종료", handover=True
+            )
+        if job.mode == "watch" and self._background:
+            # A viewing reminder is meant to be seen: bring the window back for it.
+            self._background = False
+            self.showNormal()
+            self.activateWindow()
+            self._sync_osd_geometry()
+        # While the window is closed, a scheduled recording runs without picture and sound too.
+        stealth = job.mode == "stealth" or self._background
         if not self.tune_to_channel(target, stealth=stealth):
             self._schedule_failed(job, "TV 카드를 열 수 없어 채널을 수신하지 못했습니다.")
+            if self._background and not self.engine.is_recording:
+                self._stop_stream()
             return
         self._sched_rec_path = ""
         if job.mode in ("record", "stealth"):
             path = self.engine.start_recording(custom_title=job.title, stealth=stealth)
             if not path:
                 self._schedule_failed(job, "녹화 파일을 만들 수 없습니다 (저장 폴더/디스크 공간 확인).")
+                if self._background:
+                    self._stop_stream()
                 return
             self._sched_rec_path = path
             self._update_rec_button_style(True)
+            if stealth:
+                self.lbl_st_mode.setText(f"[스텔스 녹화중] {os.path.basename(path)}")
             self.tray.showMessage(__app_name__, f"예약 녹화 시작: {job.title}\n{os.path.basename(path)}", QSystemTrayIcon.Information, 3500)
         self.refresh_schedule_table()
 
@@ -1745,11 +2028,18 @@ class MainWindow(QMainWindow):
         reason = info.get("reason", "")
         note = {"timer": "지정 시간 녹화 완료", "error": "녹화 중단됨"}.get(reason, "")
         self._sched_rec_path = ""
-        self._after_recording_stopped(info.get("path", ""), info.get("subtitles", []), note=note)
+        was_stealth = bool(info.get("stealth", False))
+        self._after_recording_stopped(
+            info.get("path", ""), info.get("subtitles", []), was_stealth=was_stealth, note=note
+        )
         msg = info.get("message", "")
         if reason == "error" and msg:
             self.lbl_st_mode.setText(f"오류: {msg}")
             self.tray.showMessage(__app_name__, msg, QSystemTrayIcon.Warning, 8000)
+        elif self._background and info.get("path"):
+            self.tray.showMessage(
+                __app_name__, f"녹화 저장 완료: {os.path.basename(info['path'])}", QSystemTrayIcon.Information, 3500
+            )
 
     def _on_sleep_timer_due_ui(self) -> None:
         if self.engine.is_recording:
@@ -1772,6 +2062,10 @@ class MainWindow(QMainWindow):
                 self.lbl_st_av.setText(f"{w}x{h}{fps_str}{aud_str}")
         except Exception:
             pass
+
+        # A programme started or ended: move the "now" row and drop what is over.
+        if self._epg_next_change and time.time() >= self._epg_next_change:
+            self.refresh_epg_table()
 
         # Keep the PC awake during manual recordings as well (scheduled ones already do).
         self.scheduler.set_keep_awake(self.engine.is_recording or self.engine.pending_remux > 0)

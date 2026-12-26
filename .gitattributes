@@ -1,7 +1,7 @@
 # Keep the repository line-ending stable regardless of each machine's core.autocrlf.
 * text=auto
 
-# The driver package is covered by a WHQL catalog signature (skytvhdred.cat lists the
+# The driver package is covered by the manufacturer's catalog signature (skytvhdred.cat lists the
 # hash of every file, including the INF with CRLF line endings). Never normalize it.
 driver/win11_x64/** -text
 

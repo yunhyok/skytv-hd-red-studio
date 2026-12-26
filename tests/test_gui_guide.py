@@ -126,19 +126,19 @@ def test_selection_follows_its_channel_through_filtering_and_rediscovery(app, wi
 
 def test_guide_drops_finished_programmes_and_moves_the_now_row(app, window):
     win = window("ok")
-    now = int(time.time())
     assert win.tune_to_channel(win.storage.channels[0])
+    now = int(time.time())                                        # after the tuner start, which can be slow
     feed_eit(win, [
         (1, now - 7200, 3600, "끝난 방송"),
-        (2, now - 3600, 3603, "지금 방송"),                        # ends in 3 seconds
-        (3, now + 3, 1800, "다음 방송"),
+        (2, now - 3600, 3606, "지금 방송"),                        # ends in 6 seconds
+        (3, now + 6, 1800, "다음 방송"),
     ])
-    assert pump(app, 3, until=lambda: guide_titles(win) == ["지금 방송", "다음 방송"])
+    assert pump(app, 4, until=lambda: guide_titles(win) == ["지금 방송", "다음 방송"])
     now_color = win.tbl_epg.item(0, 1).background().color().name()
     assert win.tbl_epg.item(1, 1).background().color().name() != now_color
     win.tbl_epg.selectRow(1)                                      # the user is reading "다음 방송"
 
-    assert pump(app, 8, until=lambda: guide_titles(win) == ["다음 방송"])   # v1.1.0 never refreshed by itself
+    assert pump(app, 12, until=lambda: guide_titles(win) == ["다음 방송"])  # v1.1.0 never refreshed by itself
     assert win.tbl_epg.item(0, 1).background().color().name() == now_color
     assert win.tbl_epg.currentRow() == 0                          # still the programme that was selected
     assert "다음 방송" in win.txt_epg_desc.toPlainText()

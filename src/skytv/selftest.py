@@ -280,6 +280,28 @@ def run_selftest(argv: List[str]) -> int:
             _wait(lambda: False, 3.0, pump)
             d["status_after_autotune"] = win.lbl_st_mode.text()
             d["channels_listed"] = win.tbl_channels.rowCount() if hasattr(win, "tbl_channels") else -1
+            # Layout with this PC's real fonts: the splitter must be able to hand width to the side
+            # panel (in v1.1.0 the one-row control bar left the video pane no room to shrink).
+            sizes = win.splitter.sizes()
+            bar_height = win.ctrl_bar.height()
+            left_min = win.splitter.widget(0).minimumSizeHint().width()
+            win.splitter.setSizes([left_min, sum(sizes) - left_min])
+            _wait(lambda: False, 0.3, pump)
+            narrow = win.splitter.sizes()
+            screen = app.primaryScreen().size() if app.primaryScreen() is not None else None
+            d["layout"] = {
+                "screen": [screen.width(), screen.height()] if screen is not None else [],
+                "window": [win.width(), win.height()],
+                "splitter_default": sizes,
+                "splitter_narrowest_video": narrow,
+                "control_bar_one_row_width": win.ctrl_bar.sizeHint().width(),
+                "control_bar_height_default_and_narrow": [bar_height, win.ctrl_bar.height()],
+            }
+            win.splitter.setSizes(sizes)
+            if len(sizes) != 2 or len(narrow) != 2 or narrow[1] <= sizes[1]:
+                d["error"] = "the splitter cannot give width to the side panel"
+                return False
+
             if media and os.path.isfile(media):
                 win.play_recorded_file(media)
                 started = _wait(lambda: bool(win.mpv.width) and (win.mpv.time_pos or 0) > 0.2, 20.0, pump)
@@ -298,26 +320,6 @@ def run_selftest(argv: List[str]) -> int:
                 if not (applied.get("left") not in ("", "[]") and applied.get("right") not in ("", "[]")):
                     d["error"] = "dual-mono filter was not applied"
                     return False
-            # Layout with this PC's real fonts: the splitter must be able to hand width to the side
-            # panel (in v1.1.0 the one-row control bar left the video pane no room to shrink).
-            sizes = win.splitter.sizes()
-            bar_height = win.ctrl_bar.height()
-            left_min = win.splitter.widget(0).minimumSizeHint().width()
-            win.splitter.setSizes([left_min, sum(sizes) - left_min])
-            _wait(lambda: False, 0.3, pump)
-            narrow = win.splitter.sizes()
-            d["layout"] = {
-                "window": [win.width(), win.height()],
-                "splitter_default": sizes,
-                "splitter_narrowest_video": narrow,
-                "control_bar_one_row_width": win.ctrl_bar.sizeHint().width(),
-                "control_bar_height_default_and_narrow": [bar_height, win.ctrl_bar.height()],
-            }
-            win.splitter.setSizes(sizes)
-            if len(sizes) != 2 or len(narrow) != 2 or narrow[1] <= sizes[1]:
-                d["error"] = "the splitter cannot give width to the side panel"
-                return False
-
             # Closing the window while a schedule is pending: the app stays (tray), the player stops,
             # and opening the window again brings it back.
             from datetime import datetime, timedelta

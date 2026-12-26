@@ -48,7 +48,7 @@ $extra = "version=$($res.version) frozen=$($res.frozen) | $($mpv.mpv_version) | 
 $lay = $win.layout
 $tray = $win.closed_to_tray
 if ($lay) {
-    $extra += " | window=$($lay.window -join 'x') splitter=$($lay.splitter_default -join '+') narrowest_video=$($lay.splitter_narrowest_video -join '+') bar_one_row=$($lay.control_bar_one_row_width) bar_height=$($lay.control_bar_height_default_and_narrow -join '/')"
+    $extra += " | screen=$($lay.screen -join 'x') window=$($lay.window -join 'x') splitter=$($lay.splitter_default -join '+') narrowest_video=$($lay.splitter_narrowest_video -join '+') bar_one_row=$($lay.control_bar_one_row_width) bar_height=$($lay.control_bar_height_default_and_narrow -join '/')"
 }
 if ($tray) {
     $extra += " | close_to_tray: hidden=$($tray.hidden) player_idle=$($tray.player_idle) visible_again=$($tray.visible_again) tray_available=$($tray.tray_available)"

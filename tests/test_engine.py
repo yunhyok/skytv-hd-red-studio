@@ -345,3 +345,14 @@ def test_live_url_changes_with_every_tune(env):
     first = eng.tune_channel(channel(14))
     second = eng.tune_channel(channel(14))
     assert first != second
+
+
+def test_daemon_that_cannot_load_its_dlls_is_reported_as_such():
+    from skytv.engine import describe_daemon_early_exit
+
+    # Windows reports STATUS_DLL_NOT_FOUND either unsigned (subprocess) or signed (cmd, PowerShell)
+    for code in (0xC0000135, -1073741515):
+        msg = describe_daemon_early_exit(code)
+        assert "DLL" in msg and "0xC0000135" in msg and "다시 설치" in msg
+    assert "TV 카드" in describe_daemon_early_exit(1)
+    assert "TV 카드" in describe_daemon_early_exit(None)

@@ -81,7 +81,7 @@ jobs:
           $dist = 'dist\SkyTvHdRedStudio'
           $need = @(
             'SkyTvHdRedStudio.exe', '_internal\libmpv-2.dll', '_internal\skytv\bin\skytv_bda.exe',
-            '_internal\VCRUNTIME140.dll', '_internal\VCRUNTIME140_1.dll', '_internal\MSVCP140.dll',
+            '_internal\skytv\bin\MSVCP140.dll', '_internal\skytv\bin\VCRUNTIME140.dll', '_internal\skytv\bin\VCRUNTIME140_1.dll',
             '_internal\driver\Install-SkyTvDriver.ps1', '_internal\driver\win11_x64\skyhdred.inf',
             '_internal\assets\app.ico'
           )
@@ -89,6 +89,10 @@ jobs:
           if ($missing) { Write-Host "::error title=PyInstaller::missing from the bundle: $($missing -join ', ')"; exit 1 }
           $mb = [math]::Round(((Get-ChildItem $dist -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
           Write-Host "::notice title=PyInstaller::bundle complete, $mb MB"
+
+      - name: BDA engine starts without an installed Visual C++ runtime
+        shell: pwsh
+        run: ./scripts/ci_clean_runtime_check.ps1 -BinDir dist\SkyTvHdRedStudio\_internal\skytv\bin
 
       - name: Self test of the frozen build
         shell: pwsh

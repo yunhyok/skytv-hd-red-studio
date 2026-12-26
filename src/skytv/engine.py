@@ -47,6 +47,25 @@ _DAEMON_ERROR_KO = {
     "Failed to bind local TS socket": "BDA 엔진이 로컬 TS 소켓을 열지 못했습니다.",
 }
 
+STATUS_DLL_NOT_FOUND = 0xC0000135
+STATUS_ENTRYPOINT_NOT_FOUND = 0xC0000139
+
+
+def describe_daemon_early_exit(returncode: Optional[int]) -> str:
+    """Message for a daemon that ended before printing anything."""
+    code = None if returncode is None else returncode & 0xFFFFFFFF
+    if code in (STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND):
+        # Windows could not load the exe at all (e.g. missing Visual C++ runtime DLLs)
+        return (
+            "BDA 엔진(skytv_bda.exe)을 시작할 수 없습니다. 실행에 필요한 구성 요소(DLL)가 없거나 "
+            f"손상되었습니다 (코드 0x{code:08X}). 프로그램을 다시 설치하십시오."
+        )
+    suffix = "" if code is None else f" (종료 코드 {returncode})"
+    return (
+        "BDA 튜너 초기화에 실패했습니다. 다른 프로그램(PotPlayer 등)이 "
+        f"TV 카드를 사용 중인지 확인하십시오.{suffix}"
+    )
+
 
 def no_window_flags() -> int:
     """CREATE_NO_WINDOW exists only on Windows; elsewhere (tests) no flag is needed."""
@@ -394,10 +413,11 @@ class BroadcastEngine:
                             "TV 카드 드라이버 상태를 확인하십시오."
                         )
                     elif not first_line:
-                        error_msg = (
-                            "BDA 튜너 초기화에 실패했습니다. 다른 프로그램(PotPlayer 등)이 "
-                            "TV 카드를 사용 중인지 확인하십시오."
-                        )
+                        try:
+                            early_code: Optional[int] = proc.wait(timeout=2.0)
+                        except (subprocess.TimeoutExpired, OSError):
+                            early_code = None
+                        error_msg = describe_daemon_early_exit(early_code)
                     else:
                         try:
                             msg = json.loads(first_line)

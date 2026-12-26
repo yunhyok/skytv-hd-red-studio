@@ -199,6 +199,17 @@ def run_selftest(argv: List[str]) -> int:
             d["exe"] = get_bda_exe_path()
             res = BroadcastEngine.enumerate_hardware()
             d["result"] = res
+            if getattr(sys, "frozen", False):
+                # the daemon must not depend on a Visual C++ redistributable installed on the PC
+                bin_dir = os.path.dirname(get_bda_exe_path())
+                missing = [
+                    n for n in ("MSVCP140.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll")
+                    if not os.path.isfile(os.path.join(bin_dir, n))
+                ]
+                d["vc_runtime_beside_daemon"] = not missing
+                if missing:
+                    d["error"] = "missing next to skytv_bda.exe: " + ", ".join(missing)
+                    return False
             return isinstance(res.get("tuners"), list) and "error" not in res
 
         report.run("bda_enumerate", check_enum)

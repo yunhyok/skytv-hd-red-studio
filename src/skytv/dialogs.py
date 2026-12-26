@@ -9,9 +9,10 @@ Dialogs for SKYTV HD RED Studio:
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import threading
 from typing import List, Optional
 
-from PySide6.QtCore import QDateTime, Qt, Signal
+from PySide6.QtCore import QDateTime, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -115,11 +116,32 @@ class ChannelScanDialog(BaseDarkDialog):
         btns.addWidget(self.btn_close)
         lay.addLayout(btns)
 
+        self._scanning = False
+        self._close_when_done = False
         self.btn_start.clicked.connect(self._start_scan)
         self.btn_cancel.clicked.connect(self.engine.cancel_scan)
         self.btn_close.clicked.connect(self.accept)
         self.progress_sig.connect(self._on_progress)
         self.done_sig.connect(self._on_done)
+
+    def _request_close_during_scan(self) -> bool:
+        """X / Esc during a scan: cancel it and close only after the scan thread has finished."""
+        if not self._scanning:
+            return False
+        self._close_when_done = True
+        self.engine.cancel_scan()
+        self.lbl_status.setText("검색을 중지하는 중입니다...")
+        return True
+
+    def reject(self) -> None:
+        if not self._request_close_during_scan():
+            super().reject()
+
+    def closeEvent(self, event) -> None:
+        if self._request_close_during_scan():
+            event.ignore()
+        else:
+            super().closeEvent(event)
 
     def _on_mode_changed(self) -> None:
         self._set_full_range()
@@ -139,6 +161,8 @@ class ChannelScanDialog(BaseDarkDialog):
         self.btn_start.setEnabled(False)
         self.btn_cancel.setEnabled(True)
         self.btn_close.setEnabled(False)
+        self._scanning = True
+        self._close_when_done = False
         self.engine.scan_channels(
             input_type=self.cmb_input.currentData(),
             ch_start=s,
@@ -159,10 +183,13 @@ class ChannelScanDialog(BaseDarkDialog):
             self.log_list.scrollToBottom()
 
     def _on_done(self, found: list) -> None:
+        self._scanning = False
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.btn_close.setEnabled(True)
         self.lbl_status.setText(f"채널 검색 완료: 총 {len(found)}개 가상 채널 수신 확인")
+        if self._close_when_done:
+            self.accept()
 
 
 class ChannelEditDialog(BaseDarkDialog):
@@ -181,8 +208,17 @@ class ChannelEditDialog(BaseDarkDialog):
             self.cmb_input.setCurrentIndex(1)
 
         self.spn_phys = QSpinBox(); self.spn_phys.setRange(1, 135); self.spn_phys.setValue(ch.phys_channel if ch else 14)
-        self.spn_major = QSpinBox(); self.spn_major.setRange(1, 999); self.spn_major.setValue(ch.major if ch else 14)
-        self.spn_minor = QSpinBox(); self.spn_minor.setRange(1, 99); self.spn_minor.setValue(ch.minor if ch else 1)
+        # ATSC major/minor are 10-bit numbers (0..1023); a narrower range would silently
+        # change an existing channel's number when the dialog is saved.
+        self.spn_major = QSpinBox(); self.spn_major.setRange(0, 1023); self.spn_major.setValue(ch.major if ch else 14)
+        self.spn_minor = QSpinBox(); self.spn_minor.setRange(0, 1023); self.spn_minor.setValue(ch.minor if ch else 1)
+        self.cmb_mod = QComboBox()
+        self.cmb_mod.addItem("8VSB", "8vsb")
+        self.cmb_mod.addItem("QAM256", "qam256")
+        self.cmb_mod.addItem("QAM64", "qam64")
+        idx_mod = self.cmb_mod.findData((ch.modulation if ch else "8vsb") or "8vsb")
+        if idx_mod >= 0:
+            self.cmb_mod.setCurrentIndex(idx_mod)
         self.edt_name = QLineEdit(ch.name if ch else "")
         self.spn_vpid = QSpinBox(); self.spn_vpid.setRange(16, 8190); self.spn_vpid.setValue(ch.video_pid if ch else 17)
         self.spn_apid = QSpinBox(); self.spn_apid.setRange(16, 8190)
@@ -192,6 +228,7 @@ class ChannelEditDialog(BaseDarkDialog):
 
         form.addRow("신호 입력:", self.cmb_input)
         form.addRow("물리 RF 채널:", self.spn_phys)
+        form.addRow("변조 방식:", self.cmb_mod)
         form.addRow("가상 주 채널(Major):", self.spn_major)
         form.addRow("가상 부 채널(Minor):", self.spn_minor)
         form.addRow("채널 이름:", self.edt_name)
@@ -223,8 +260,12 @@ class ChannelEditDialog(BaseDarkDialog):
             self._orig.major = self.spn_major.value()
             self._orig.minor = self.spn_minor.value()
             self._orig.name = name
-            self._orig.video_pid = self.spn_vpid.value()
+            if self._orig.video_pid != self.spn_vpid.value():
+                if self._orig.pcr_pid == self._orig.video_pid:
+                    self._orig.pcr_pid = self.spn_vpid.value()
+                self._orig.video_pid = self.spn_vpid.value()
             self._orig.audio_tracks = tracks
+            self._orig.modulation = self.cmb_mod.currentData()
             self._orig.favorite = self.chk_fav.isChecked()
             return self._orig
         return VirtualChannel(
@@ -237,6 +278,7 @@ class ChannelEditDialog(BaseDarkDialog):
             video_pid=self.spn_vpid.value(),
             pcr_pid=self.spn_vpid.value(),
             audio_tracks=[AudioTrackInfo(pid=self.spn_apid.value())],
+            modulation=self.cmb_mod.currentData(),
             favorite=self.chk_fav.isChecked(),
         )
 
@@ -349,13 +391,26 @@ class ScheduleEditDialog(BaseDarkDialog):
         if self.cmb_channel.count() == 0:
             QMessageBox.warning(self, "채널 없음", "먼저 채널 검색으로 수신 채널을 등록하십시오.")
             return
+        if not self.cmb_channel.currentData():
+            QMessageBox.warning(self, "채널 선택", "예약할 채널이 없습니다. 먼저 채널 검색으로 채널을 등록하십시오.")
+            return
         if self.dt_end.dateTime() <= self.dt_start.dateTime():
             QMessageBox.warning(self, "시간 오류", "종료 시각은 시작 시각보다 뒤여야 합니다.")
+            return
+        repeat = self.cmb_repeat.currentData()
+        if repeat == "weekly" and not any(cb.isChecked() for cb in self.wk_checks):
+            QMessageBox.warning(self, "요일 선택", "매주 반복 예약은 요일을 하나 이상 선택해야 합니다.")
+            return
+        if repeat == "once" and self.dt_end.dateTime().toPython() <= datetime.now():
+            QMessageBox.warning(self, "시간 오류", "종료 시각이 이미 지났습니다. 1회 예약은 앞으로의 시각이어야 합니다.")
+            return
+        if repeat != "once" and self.dt_start.dateTime().secsTo(self.dt_end.dateTime()) >= 24 * 3600:
+            QMessageBox.warning(self, "시간 오류", "반복 예약의 녹화 길이는 24시간보다 짧아야 합니다.")
             return
         self.accept()
 
     def result_schedule(self) -> RecordingSchedule:
-        ch_key = self.cmb_channel.currentData()
+        ch_key = self.cmb_channel.currentData() or ""
         ch_lbl = self.cmb_channel.currentText().split(" (RF")[0]
         st_iso = self.dt_start.dateTime().toPython().replace(microsecond=0).isoformat()
         et_iso = self.dt_end.dateTime().toPython().replace(microsecond=0).isoformat()
@@ -477,8 +532,14 @@ class SettingsDialog(BaseDarkDialog):
 
 
 class DriverManagerDialog(BaseDarkDialog):
+    # Diagnosis and installation run PowerShell for several seconds (installation up to minutes,
+    # with a UAC prompt); doing that on the UI thread froze the whole application.
+    status_ready = Signal(object, object)
+    action_done = Signal(str, bool, str)
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self._busy = False
         self.setWindowTitle("SKYTV HD RED - Windows 11 64-bit 드라이버 관리자")
         self.resize(560, 410)
 
@@ -524,18 +585,56 @@ class DriverManagerDialog(BaseDarkDialog):
         row2.addWidget(btn_close)
         lay.addLayout(row2)
 
+        self._action_buttons = (btn_refresh, btn_install, btn_backup)
         btn_refresh.clicked.connect(self.refresh_status)
         btn_install.clicked.connect(self._do_install)
         btn_backup.clicked.connect(self._do_backup)
-        btn_hvci.clicked.connect(open_core_isolation_settings)
+        btn_hvci.clicked.connect(self._open_hvci_settings)
         btn_close.clicked.connect(self.accept)
+        self.status_ready.connect(self._apply_status)
+        self.action_done.connect(self._on_action_done)
 
         self.refresh_status()
 
+    def _open_hvci_settings(self) -> None:
+        try:
+            open_core_isolation_settings()
+        except (OSError, AttributeError) as exc:
+            QMessageBox.warning(self, "설정 열기 실패", str(exc))
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        for b in self._action_buttons:
+            b.setEnabled(not busy)
+
+    def _run_async(self, fn) -> None:
+        def worker() -> None:
+            try:
+                fn()
+            except RuntimeError:
+                pass  # the dialog was closed and destroyed while the work was running
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def refresh_status(self) -> None:
-        d = diagnose_driver()
-        bda = BroadcastEngine.enumerate_hardware()
-        self.lbl_os.setText(f"{d.get('OsVersion', 'Unknown')} ({'64-bit' if d.get('Is64Bit') else '32-bit'})")
+        if self._busy:
+            return
+        self._set_busy(True)
+        for lbl in (self.lbl_os, self.lbl_pkg, self.lbl_hvci, self.lbl_hw, self.lbl_bda):
+            lbl.setText("확인 중...")
+            lbl.setStyleSheet("")
+        self._run_async(lambda: self.status_ready.emit(diagnose_driver(), BroadcastEngine.enumerate_hardware()))
+
+    def _apply_status(self, d: object, bda: object) -> None:
+        self._set_busy(False)
+        if not isinstance(d, dict):
+            d = {}
+        if not isinstance(bda, dict):
+            bda = {}
+        if d.get("OsVersion"):
+            self.lbl_os.setText(f"{d.get('OsVersion')} ({'64-bit' if d.get('Is64Bit') else '32-bit'})")
+        else:
+            self.lbl_os.setText("확인 불가")
         if d.get("PackageValid"):
             self.lbl_pkg.setText("정상 (WHQL 서명 유효 — v6.0.103.2)")
             self.lbl_pkg.setStyleSheet("color: #7ee787; font-weight: 600;")
@@ -543,7 +642,10 @@ class DriverManagerDialog(BaseDarkDialog):
             self.lbl_pkg.setText(f"오류: {d.get('Error', '확인 불가')}")
             self.lbl_pkg.setStyleSheet("color: #ff7b72;")
 
-        if d.get("HvciEnabled"):
+        if "HvciEnabled" not in d:
+            self.lbl_hvci.setText("확인 불가")
+            self.lbl_hvci.setStyleSheet("color: #f2cc60;")
+        elif d.get("HvciEnabled"):
             self.lbl_hvci.setText("활성화됨 (드라이버 차단 시 코어 격리에서 '메모리 무결성' 해제 필요)")
             self.lbl_hvci.setStyleSheet("color: #f2cc60; font-weight: 600;")
         else:
@@ -558,23 +660,34 @@ class DriverManagerDialog(BaseDarkDialog):
             self.lbl_hw.setText("장치가 감지되지 않음 (미장착 또는 드라이버 미설치)")
             self.lbl_hw.setStyleSheet("color: #f2cc60;")
 
-        tuners = [t.get("name", "") for t in bda.get("tuners", [])]
+        tuners = [t.get("name", "") for t in bda.get("tuners", []) if isinstance(t, dict)]
         self.lbl_bda.setText(", ".join(tuners) if tuners else "등록된 BDA 튜너 없음")
 
     def _do_install(self) -> None:
-        ok, msg = run_driver_action("Install")
-        self.refresh_status()
-        if ok:
-            QMessageBox.information(self, "드라이버 설치 완료", f"Windows DriverStore 등록 및 설치가 완료되었습니다.\n\n{msg}")
-        else:
-            QMessageBox.warning(self, "드라이버 설치 실패", msg)
+        if self._busy:
+            return
+        self._set_busy(True)
+        self.lbl_pkg.setText("설치 중... (관리자 권한 확인 창이 뜨면 허용하십시오)")
+        self._run_async(lambda: self.action_done.emit("Install", *run_driver_action("Install")))
 
     def _do_backup(self) -> None:
+        if self._busy:
+            return
         dest = QFileDialog.getExistingDirectory(self, "드라이버 백업 저장 폴더 선택")
         if not dest:
             return
-        ok, msg = run_driver_action("Backup", backup_dir=dest)
-        if ok:
+        self._set_busy(True)
+        self._run_async(lambda: self.action_done.emit("Backup", *run_driver_action("Backup", backup_dir=dest)))
+
+    def _on_action_done(self, action: str, ok: bool, msg: str) -> None:
+        self._set_busy(False)
+        if action == "Install":
+            self.refresh_status()
+            if ok:
+                QMessageBox.information(self, "드라이버 설치 완료", f"Windows DriverStore 등록 및 설치가 완료되었습니다.\n\n{msg}")
+            else:
+                QMessageBox.warning(self, "드라이버 설치 실패", msg)
+        elif ok:
             QMessageBox.information(self, "백업 완료", msg)
         else:
             QMessageBox.warning(self, "백업 실패", msg)

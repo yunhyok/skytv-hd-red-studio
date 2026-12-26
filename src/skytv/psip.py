@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import re
 import struct
 import threading
+import time
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 GPS_EPOCH_UNIX = 315964800  # 1980-01-06 00:00:00 UTC
@@ -103,6 +104,12 @@ class AudioTrackInfo:
     acmod: int = 2  # 0 = 1+1 Dual-Mono, 1 = Mono, 2 = Stereo, 7 = 5.1ch
     bsmod: int = 0  # 0 = Main, 2 = Visually Impaired (화면해설), 3+ = Commentary/Sub
 
+    @classmethod
+    def from_dict(cls, d: dict) -> "AudioTrackInfo":
+        """Tolerant loader: unknown keys (written by a newer version) are ignored."""
+        known = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
+        return cls(**known)
+
     @property
     def is_dual_mono(self) -> bool:
         return self.acmod == 0
@@ -132,6 +139,9 @@ class VirtualChannel:
     access_controlled: bool = False
     modulation: str = "8vsb"
     favorite: bool = False
+    # True only when name / major-minor / source_id came from a received VCT (not persisted).
+    # Without it those three are placeholders guessed from the RF and program number.
+    psip_named: bool = False
 
     @property
     def channel_number_str(self) -> str:
@@ -175,7 +185,7 @@ class VirtualChannel:
 
     @classmethod
     def from_dict(cls, d: dict) -> "VirtualChannel":
-        tracks = [AudioTrackInfo(**t) for t in d.get("audio_tracks", [])]
+        tracks = [AudioTrackInfo.from_dict(t) for t in d.get("audio_tracks", []) if isinstance(t, dict)]
         return cls(
             input_type=d.get("input_type", "cable"),
             phys_channel=int(d["phys_channel"]),
@@ -235,6 +245,10 @@ class TsStreamAnalyzer:
         self.on_channels_updated = on_channels_updated
         self.on_epg_updated = on_epg_updated
         self._lock = threading.RLock()
+        # EPG is kept per physical mux so it survives channel changes and is never mixed between
+        # two muxes that happen to reuse the same source_id.
+        self._epg_stores: Dict[Tuple[str, int], Dict[int, Dict[int, EpgEvent]]] = {}
+        self._ett_stores: Dict[Tuple[str, int], Dict[Tuple[int, int], str]] = {}
         self.reset(input_type, phys_channel)
 
     def reset(self, input_type: Optional[str] = None, phys_channel: Optional[int] = None) -> None:
@@ -247,15 +261,43 @@ class TsStreamAnalyzer:
             self._eit_pids: Set[int] = set()
             self._ett_pids: Set[int] = set()
             self._sec_bufs: Dict[int, bytearray] = {}
-            self._seen_sections: Set[Tuple[int, int, bytes]] = set()
+            # (pid, table_id, id bytes incl. section number) -> CRC of the last parsed section.
+            # Keyed by content, not by version_number: a recurring version or a different mux
+            # with the same version must still be parsed.
+            self._last_section_crc: Dict[Tuple[int, int, bytes], bytes] = {}
+            self._tsid: Optional[int] = None
             self._pat_programs: Dict[int, int] = {}  # program_number -> pmt_pid
             self._pmt_info: Dict[int, dict] = {}
             self._vct_info: Dict[int, dict] = {}
             self._ac3_probed: Dict[int, Tuple[int, int, int]] = {}  # pid -> (bitrate_kbps, acmod, bsmod)
             self.gps_utc_offset: int = 18
             self.channels: Dict[int, VirtualChannel] = {}  # program_number -> VirtualChannel
-            self.epg_by_source: Dict[int, Dict[int, EpgEvent]] = {}
-            self._ett_texts: Dict[Tuple[int, int], str] = {}
+            mux = (self.input_type, self.phys_channel)
+            self.epg_by_source: Dict[int, Dict[int, EpgEvent]] = self._epg_stores.setdefault(mux, {})
+            self._ett_texts: Dict[Tuple[int, int], str] = self._ett_stores.setdefault(mux, {})
+            self._prune_epg(self.epg_by_source, self._ett_texts)
+
+    @staticmethod
+    def _prune_epg(store: Dict[int, Dict[int, "EpgEvent"]], ett: Dict[Tuple[int, int], str]) -> None:
+        """Forget programmes that ended more than 3 hours ago (bounds memory on long sessions)."""
+        cutoff = int(time.time()) - 3 * 3600
+        for src_id, events in store.items():
+            for ev_id in [k for k, ev in events.items() if ev.end_unix < cutoff]:
+                del events[ev_id]
+                ett.pop((src_id, ev_id), None)
+
+    def _clear_psi_state(self) -> None:
+        """Drop everything learned from PAT/PMT/VCT (used when the transport stream itself changes)."""
+        self._psi_pids = {0x0000, 0x1FFB}
+        self._eit_pids = set()
+        self._ett_pids = set()
+        self._sec_bufs = {}
+        self._last_section_crc = {}
+        self._pat_programs = {}
+        self._pmt_info = {}
+        self._vct_info = {}
+        self._ac3_probed = {}
+        self.channels = {}
 
     def feed_chunk(self, chunk: bytes) -> None:
         mv = memoryview(chunk)
@@ -332,15 +374,34 @@ class TsStreamAnalyzer:
             del buf[:slen]
             if mpeg_crc32(sec) != 0:
                 continue
-            sig = (pid, sec[0], sec[3:13] if sec[0] == 0xCC else sec[3:8])
-            if sig in self._seen_sections and sec[0] not in (0xCD,):
+            if len(sec) < 12:
                 continue
-            self._seen_sections.add(sig)
-            self._parse_section(pid, sec)
+            tid = sec[0]
+            if tid != 0xCD:  # STT changes every second and is cheap; everything else is deduplicated
+                # id = table_id_extension + section_number (+ ETM_id for ETT); version byte excluded
+                ident = sec[3:5] + sec[6:7] + (sec[9:13] if tid == 0xCC else b"")
+                slot = (pid, tid, ident)
+                crc = sec[-4:]
+                if self._last_section_crc.get(slot) == crc:
+                    continue
+                self._last_section_crc[slot] = crc
+            try:
+                self._parse_section(pid, sec)
+            except (IndexError, struct.error):
+                # A CRC-valid but structurally short section must never stop the stream thread.
+                continue
 
     def _parse_section(self, pid: int, s: bytes) -> None:
         tid = s[0]
         if tid == 0x00 and pid == 0x0000:  # PAT
+            tsid = (s[3] << 8) | s[4]
+            if self._tsid is not None and tsid != self._tsid:
+                # Another transport stream is arriving on this RF (late data of the previous mux
+                # was parsed first): forget what was learned and start over with this one.
+                keep_crc = (pid, tid, s[3:5] + s[6:7])
+                self._clear_psi_state()
+                self._last_section_crc[keep_crc] = s[-4:]
+            self._tsid = tsid
             pos = 8
             changed = False
             while pos + 4 <= len(s) - 4:
@@ -420,6 +481,7 @@ class TsStreamAnalyzer:
                     continue
                 ext_name, sld_vpid, sld_audios = self._parse_vct_descriptors(descs)
                 self._vct_info[prog] = {
+                    "from_vct": True,
                     "major": major,
                     "minor": minor,
                     "name": sname or ext_name or f"CH {self.phys_channel}-{prog}",
@@ -545,17 +607,46 @@ class TsStreamAnalyzer:
             t, l = descs[p], descs[p + 1]
             b = descs[p + 2 : p + 2 + l]
             p += 2 + l
-            if t == 0x87 and len(b) >= 4:
-                # Korean RRT region 0x04 or rating dimension index
-                txt = decode_mss(b[3:])
-                if txt:
-                    return txt
+            if t == 0x87 and len(b) >= 1:
+                # A/65 content_advisory_descriptor: for each region
+                #   rating_region(8) rated_dimensions(8) {dimension(8) reserved(4) value(4)}*
+                #   rating_description_length(8) rating_description_text(MSS)
+                q = 1
+                for _ in range(b[0] & 0x3F):
+                    if q + 2 > len(b):
+                        break
+                    dims = b[q + 1]
+                    q += 2 + 2 * dims
+                    if q >= len(b):
+                        break
+                    dlen = b[q]
+                    txt = decode_mss(b[q + 1 : q + 1 + dlen]) if dlen else ""
+                    q += 1 + dlen
+                    if txt:
+                        return txt
         return ""
 
     def _rebuild_channels(self) -> None:
         progs = set(self._pat_programs.keys()) | set(self._pmt_info.keys()) | set(self._vct_info.keys())
         progs.discard(0)
         changed = False
+
+        # PIDs declared by each program (PMT + VCT service location). The "main audio PID + 1"
+        # heuristic below must never steal a PID that belongs to a different program.
+        declared: Dict[int, Set[int]] = {}
+        for pnum in progs:
+            pmt = self._pmt_info.get(pnum, {})
+            vct = self._vct_info.get(pnum, {})
+            pids = {t.pid for t in pmt.get("audios", [])} | {t.pid for t in vct.get("sld_audios", [])}
+            for vp in (pmt.get("video_pid"), vct.get("sld_vpid"), pmt.get("pcr_pid")):
+                if vp:
+                    pids.add(vp)
+            declared[pnum] = pids
+        declared_elsewhere: Dict[int, Set[int]] = {
+            pnum: set().union(*[p for other, p in declared.items() if other != pnum]) if len(declared) > 1 else set()
+            for pnum in progs
+        }
+
         for pnum in sorted(progs):
             pmt = self._pmt_info.get(pnum, {})
             vct = self._vct_info.get(pnum, {})
@@ -580,7 +671,11 @@ class TsStreamAnalyzer:
             if track_by_pid:
                 main_pid = next(iter(track_by_pid.keys()))
                 sub_cand = main_pid + 1
-                if sub_cand in self._ac3_probed and sub_cand not in track_by_pid:
+                if (
+                    sub_cand in self._ac3_probed
+                    and sub_cand not in track_by_pid
+                    and sub_cand not in declared_elsewhere.get(pnum, set())
+                ):
                     br, acmod, bsmod = self._ac3_probed[sub_cand]
                     sub_lbl = "부음성 (화면해설)" if bsmod == 2 else "부음성 (외국어/화면해설)"
                     track_by_pid[sub_cand] = AudioTrackInfo(
@@ -608,12 +703,14 @@ class TsStreamAnalyzer:
                 name=vct.get("name", f"CH {self.phys_channel}-{pnum}"),
                 extended_name=vct.get("ext_name", ""),
                 program_number=pnum,
-                source_id=vct.get("source_id", pnum),
+                # 0 = unknown: without a VCT there is no source_id, so no EPG can be matched
+                source_id=vct.get("source_id", 0),
                 video_pid=v_pid,
                 video_stream_type=v_type,
                 pcr_pid=pcr_pid,
                 audio_tracks=list(track_by_pid.values()),
                 access_controlled=vct.get("access_controlled", False),
+                psip_named=bool(vct.get("from_vct")),
             )
             prev = self.channels.get(pnum)
             if prev != ch:
@@ -627,10 +724,31 @@ class TsStreamAnalyzer:
         with self._lock:
             return sorted(self.channels.values(), key=lambda c: (c.major, c.minor, c.program_number))
 
-    def get_epg_events(self, source_id: int) -> List[EpgEvent]:
+    def _epg_store_for(self, input_type: Optional[str], phys_channel: Optional[int]) -> Dict[int, Dict[int, EpgEvent]]:
+        if input_type is None or phys_channel is None:
+            return self.epg_by_source
+        return self._epg_stores.get((input_type, phys_channel), {})
+
+    def get_epg_events(
+        self,
+        source_id: int,
+        input_type: Optional[str] = None,
+        phys_channel: Optional[int] = None,
+    ) -> List[EpgEvent]:
+        """Events of one source on one mux (default: the mux being received), sorted by start time."""
         with self._lock:
-            evs = list(self.epg_by_source.get(source_id, {}).values())
+            evs = list(self._epg_store_for(input_type, phys_channel).get(source_id, {}).values())
             return sorted(evs, key=lambda e: e.start_unix)
+
+    def find_epg_event(
+        self,
+        source_id: int,
+        event_id: int,
+        input_type: Optional[str] = None,
+        phys_channel: Optional[int] = None,
+    ) -> Optional[EpgEvent]:
+        with self._lock:
+            return self._epg_store_for(input_type, phys_channel).get(source_id, {}).get(event_id)
 
 
 class SptsRewriter:
@@ -651,14 +769,39 @@ class SptsRewriter:
         self._cc_pmt: int = 0
         self._pkt_counter: int = 0
         self._synced_keyframe: bool = False
+        self._pcr_pid: int = 0x11
+        self._pmt_version: int = 0
+        self._pmt_body: bytes = b""
         self.configure(0x11, 0x02, [AudioTrackInfo(pid=0x14, lang="kor"), AudioTrackInfo(pid=0x15, lang="eng", label="부음성")])
 
-    def configure(self, video_pid: int, video_type: int, audio_tracks: List[AudioTrackInfo], reset_sync: bool = True) -> None:
+    @property
+    def audio_pids(self) -> List[int]:
+        with self._lock:
+            return [t.pid for t in self._audio_tracks]
+
+    @property
+    def video_pid(self) -> int:
+        return self._video_pid
+
+    @property
+    def pcr_pid(self) -> int:
+        return self._pcr_pid
+
+    def configure(
+        self,
+        video_pid: int,
+        video_type: int,
+        audio_tracks: List[AudioTrackInfo],
+        reset_sync: bool = True,
+        pcr_pid: int = 0,
+    ) -> None:
         with self._lock:
             self._video_pid = video_pid
             self._video_type = video_type or 0x02
             self._audio_tracks = list(audio_tracks) if audio_tracks else [AudioTrackInfo(pid=video_pid + 3)]
-            self._keep_pids = {video_pid} | {t.pid for t in self._audio_tracks}
+            # Broadcasters may carry the PCR on its own PID; it must be kept and declared as such.
+            self._pcr_pid = pcr_pid if 0x10 <= pcr_pid < 0x1FFF else video_pid
+            self._keep_pids = {video_pid, self._pcr_pid} | {t.pid for t in self._audio_tracks}
             if reset_sync:
                 self._synced_keyframe = False
 
@@ -686,17 +829,22 @@ class SptsRewriter:
                     audio_type_byte,
                 ])
             slen = 9 + len(es) + 4
+            body = bytes([self._pcr_pid >> 8, self._pcr_pid & 0xFF]) + bytes(es)
+            if self._pmt_body and body != self._pmt_body:
+                # version_number must change whenever the PMT content changes (ISO/IEC 13818-1)
+                self._pmt_version = (self._pmt_version + 1) & 0x1F
+            self._pmt_body = body
             pmt = bytearray([
                 0x02,
                 0xB0 | ((slen >> 8) & 0x0F),
                 slen & 0xFF,
                 0x00,
                 0x01,
-                0xC1,
+                0xC1 | (self._pmt_version << 1),
                 0x00,
                 0x00,
-                0xE0 | ((video_pid >> 8) & 0x1F),
-                video_pid & 0xFF,
+                0xE0 | ((self._pcr_pid >> 8) & 0x1F),
+                self._pcr_pid & 0xFF,
                 0xF0,
                 0x00,
             ]) + es
@@ -715,7 +863,6 @@ class SptsRewriter:
         n = len(mv)
         with self._lock:
             vpid = self._video_pid
-            vtype = self._video_type
             keep = self._keep_pids
             pat_sec = self._pat_sec
             pmt_sec = self._pmt_sec

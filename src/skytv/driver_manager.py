@@ -9,6 +9,11 @@ from typing import Dict
 from .storage import get_app_root
 
 
+def _no_window_flags() -> int:
+    """CREATE_NO_WINDOW exists only on Windows."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def get_driver_script_path() -> str:
     root = get_app_root()
     cand = os.path.join(root, "driver", "Install-SkyTvDriver.ps1")
@@ -42,8 +47,8 @@ def diagnose_driver() -> Dict[str, object]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=20,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=60,
+            creationflags=_no_window_flags(),
         )
         line = next((ln.strip() for ln in reversed(proc.stdout.splitlines()) if ln.strip().startswith("{")), "")
         if line:
@@ -77,13 +82,16 @@ def run_driver_action(action: str, backup_dir: str = "") -> tuple[bool, str]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=120,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            # Install/Uninstall wait for the UAC prompt and for pnputil; 2 minutes was too short
+            timeout=120 if action == "Backup" else 900,
+            creationflags=_no_window_flags(),
         )
         msg = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode == 0:
             return True, msg or f"{action} 작업이 완료되었습니다."
         return False, msg or f"작업 실패 (종료 코드 {proc.returncode})"
+    except subprocess.TimeoutExpired:
+        return False, "작업이 제한 시간 안에 끝나지 않았습니다. 관리자 권한 확인 창이 열려 있는지 확인하십시오."
     except Exception as exc:
         return False, str(exc)
 

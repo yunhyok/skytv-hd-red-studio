@@ -1,7 +1,7 @@
 #define MyAppName "SKYTV HD RED Studio"
 ; The release workflow passes the version of src/skytv/__init__.py with /DMyAppVersion=x.y.z
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.2.0"
 #endif
 #define MyAppPublisher "yunhyok"
 #define MyAppURL "https://github.com/yunhyok/skytv-hd-red-studio"

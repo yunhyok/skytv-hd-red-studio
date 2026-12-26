@@ -377,6 +377,11 @@ class BroadcastEngine:
         proc, self._proc = self._proc, None
         self._terminate_proc(proc)
 
+    @property
+    def daemon_running(self) -> bool:
+        """True while the BDA daemon of this engine is up (it is stopped when nothing needs the tuner)."""
+        return self._running
+
     def start_daemon(self) -> bool:
         error_msg = ""
         with self._proc_lock:
@@ -482,7 +487,9 @@ class BroadcastEngine:
                 if now - self._tune_sent_at < TUNE_ACK_TIMEOUT_SEC:
                     return True
                 self._tune_acked = self._tune_sent  # daemon without acks: do not block forever
-                self._last_ack_at = now - TUNE_SETTLE_SEC
+                # Clearly past the settle time: "now - (now - SETTLE) < SETTLE" is decided by
+                # floating-point rounding and came out true for most clock values.
+                self._last_ack_at = now - 2 * TUNE_SETTLE_SEC
             return now - self._last_ack_at < TUNE_SETTLE_SEC
 
     def _stdout_reader(self, proc: subprocess.Popen, gen: int) -> None:
@@ -807,6 +814,7 @@ class BroadcastEngine:
             self._rec_file = None
             rec_path = self.recording_path
             rec_bytes = self.recording_bytes
+            was_stealth = self.recording_stealth
             self.recording_path = ""
             self.recording_auto_stop_at = None
             self.recording_stealth = False
@@ -858,7 +866,13 @@ class BroadcastEngine:
         if notify and reason != "manual" and self.on_recording_finished_cb:
             try:
                 self.on_recording_finished_cb(
-                    {"path": rec_path, "subtitles": subs, "reason": reason, "message": message}
+                    {
+                        "path": rec_path,
+                        "subtitles": subs,
+                        "reason": reason,
+                        "message": message,
+                        "stealth": was_stealth,  # the picture was off: the UI decides whether to show it again
+                    }
                 )
             except Exception:
                 pass
@@ -1065,6 +1079,9 @@ class BroadcastEngine:
         self.stop_timeshift()
         with self._proc_lock:
             self._teardown_locked()
+        # End the live stream for the player as well: no stale picture from the quick-start buffer
+        # when the tuner is started again later (the window can stay closed for hours).
+        self.http.reset_stream()
 
     def shutdown(self) -> None:
         self.stop_daemon()

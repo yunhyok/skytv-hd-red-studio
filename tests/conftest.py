@@ -41,3 +41,35 @@ def libmpv_available() -> bool:
 
 
 needs_libmpv = pytest.mark.skipif(not libmpv_available(), reason="libmpv is not installed")
+
+
+# --- Main window fixtures (used by every test_gui_*.py) ---
+@pytest.fixture
+def app():
+    from PySide6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def window(app, monkeypatch, tmp_path):
+    import skytv.engine as engine_mod
+    from guihelpers import FAKE, pump, seed_channels
+    from skytv.main_window import MainWindow
+
+    monkeypatch.setenv("FAKE_DAEMON_LOG", str(tmp_path / "daemon.log"))
+    created = []
+
+    def make(mode: str = "ok", channels=(14, 15)):
+        monkeypatch.setattr(engine_mod, "get_daemon_command", lambda: [sys.executable, FAKE, mode])
+        seed_channels(*channels)
+        win = MainWindow()
+        created.append(win)
+        win.show()
+        return win
+
+    yield make
+    for win in created:
+        win._quitting = True
+        win.close()
+    pump(app, 0.1)

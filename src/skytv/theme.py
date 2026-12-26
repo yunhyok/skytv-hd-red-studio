@@ -57,6 +57,14 @@ QTabBar::tab:selected {
 QTabBar::tab:hover:!selected {
     background-color: #363b43;
 }
+QSplitter::handle:horizontal {
+    background-color: #3a3f47;
+    border-radius: 3px;
+    margin: 60px 1px;
+}
+QSplitter::handle:horizontal:hover, QSplitter::handle:horizontal:pressed {
+    background-color: #7fa9e0;
+}
 QLineEdit, QSpinBox, QComboBox, QDateTimeEdit, QTextEdit, QPlainTextEdit, QListWidget, QTableWidget, QTreeWidget {
     background-color: #1d2025;
     color: #eceef1;

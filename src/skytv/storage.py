@@ -77,6 +77,7 @@ class AppSettings:
     pre_padding_sec: int = 30
     post_padding_sec: int = 60
     snapshot_format: str = "png"  # "png", "jpg"
+    side_panel_width: int = 0  # width the user dragged the right panel to (0: default layout)
     # Channels the user deleted by hand; live PSIP discovery must not silently re-add them.
     deleted_channel_keys: List[str] = field(default_factory=list)
 
@@ -91,6 +92,7 @@ _INT_LIMITS = {
     "caption_bg_opacity": (0, 255),
     "pre_padding_sec": (0, 600),
     "post_padding_sec": (0, 900),
+    "side_panel_width": (0, 10000),
 }
 _CHOICES = {
     "aspect_ratio": ("16:9", "4:3", "16:10", "auto", "stretch"),

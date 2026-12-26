@@ -53,7 +53,8 @@ def test_closing_with_a_pending_schedule_stops_the_tv_and_reopening_resumes_it(a
 
     win._restore_from_tray()
     assert win.isVisible()
-    assert spy.last == ("play", win.engine.live_url)
+    assert not win.engine.daemon_running                          # the window appears first, then the tuner starts
+    assert pump(app, 10, until=lambda: spy.last == ("play", win.engine.live_url))
     assert pump(app, 10, until=lambda: _watching(win))
     assert win.engine.current_channel.key == watched.key
     assert win.lbl_st_mode.text().startswith("DTV 실시간")
@@ -169,3 +170,16 @@ def test_stealth_recording_that_ends_by_itself_brings_the_picture_back(app, wind
     win.engine.recording_auto_stop_at = 1.0                       # the engine's timer ends it
     assert pump(app, 8, until=lambda: not win.engine.is_recording)
     assert pump(app, 3, until=lambda: spy.last == ("play", win.engine.live_url))   # v1.1.0 stayed black
+
+
+def test_closing_again_right_after_reopening_does_not_start_the_tv(app, window):
+    win = window("ok")
+    assert pump(app, 10, until=lambda: _watching(win))
+    spy = PlayerSpy(win)
+    _pending_schedule(win)
+    win.close()
+    win._restore_from_tray()
+    win.close()                                                   # before the delayed tuner start has run
+    pump(app, 1.0)
+    assert not win.isVisible() and not win.engine.daemon_running
+    assert not any(call[0] == "play" for call in spy.calls)

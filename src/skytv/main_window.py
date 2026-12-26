@@ -754,6 +754,14 @@ class MainWindow(QMainWindow):
             self._show_live_picture(ch)
             self.osd.show_banner("실시간 방송 화면 복귀", "녹화는 계속됩니다", ms=3000)
             return
+        # Starting the tuner again blocks for a moment: let the window appear first.
+        self.lbl_st_mode.setText("TV 수신을 다시 시작하는 중...")
+        QTimer.singleShot(50, self._resume_live_after_reopen)
+
+    def _resume_live_after_reopen(self) -> None:
+        if self._cleaned_up or self._background or self.engine.daemon_running or self.file_playback_mode:
+            return  # closed again, or a schedule / the user already started something
+        ch = self.engine.current_channel
         if ch is None:
             last_key = self.storage.settings.last_channel_key
             chs = self.storage.channels

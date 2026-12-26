@@ -36,4 +36,7 @@ skytv = ["bin/*.exe"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "-q"
+# faulthandler is switched off: on Windows its exception handler dumps every thread's stack for
+# each LuaJIT error inside libmpv (SEH code 0xE24C4A02, a normal Lua pcall), while those threads
+# keep running, and that dump itself crashed the test process with an access violation.
+addopts = "-q -p no:faulthandler"

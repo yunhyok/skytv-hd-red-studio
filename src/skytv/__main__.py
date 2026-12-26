@@ -77,8 +77,22 @@ def _start_instance_server(win) -> QLocalServer:
     return server
 
 
+def _disable_faulthandler() -> None:
+    """libmpv's LuaJIT raises Windows exceptions as part of normal operation. With faulthandler on
+    (python -X faulthandler / PYTHONFAULTHANDLER) each one makes Python dump every thread's stack
+    while those threads keep running, which can crash the process."""
+    try:
+        import faulthandler
+
+        if faulthandler.is_enabled():
+            faulthandler.disable()
+    except Exception:
+        pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     argv = list(sys.argv if argv is None else argv)
+    _disable_faulthandler()
     if "--selftest" in argv[1:]:
         from .selftest import run_selftest
 

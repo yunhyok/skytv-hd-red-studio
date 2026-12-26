@@ -1,0 +1,27 @@
+# Python / Virtual env
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Build outputs
+build/
+dist/
+installer_out/
+vendor/
+*.spec.bak
+native/build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Legacy manufacturer raw archive & local runtime data
+hd_red_v2.0p5.zip
+recordings/
+timeshift/
+*.ts
+*.mp4
+*.mkv

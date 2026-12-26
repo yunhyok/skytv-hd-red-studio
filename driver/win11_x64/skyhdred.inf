@@ -1,0 +1,332 @@
+;------------------------------------------------------------------------
+;    Copyright (c) 2010 SKYDIGITAL.
+;    All Rights Reserved.
+;
+;    This is the SKYTV HD Red driver inf file.
+;------------------------------------------------------------------------
+
+[Version]
+signature="$CHICAGO$"
+Class=Media
+ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%SKYDIGITAL%
+DriverVer=10/13/2010,6.0.103.2
+CatalogFile.ntx86=\x86\skytvhdred.cat
+CatalogFile.ntamd64=\amd64\skytvhdred.cat
+
+[Manufacturer]
+SKYDIGITAL=CX23885_SKYTV,NTAMD64
+
+[SourceDisksNames]
+1=%SKYTV_DRIVER_DISK%,,,""
+
+[SourceDisksFiles.x86]
+skytvhdred.sys=1,\x86
+skytvhdred.rom=1,\x86
+
+[SourceDisksFiles.amd64]
+skytvhdred.sys=1,\amd64
+skytvhdred.rom=1,\amd64
+
+[CX23885_SKYTV]
+%CX23885_SKYTV.DeviceDesc%=CX23885,PCI\VEN_14F1&DEV_8852&SUBSYS_052B19B8
+
+[CX23885_SKYTV.NTAMD64]
+%CX23885_SKYTV.DeviceDesc%=CX23885,PCI\VEN_14F1&DEV_8852&SUBSYS_052B19B8
+
+[CX23885]
+Include=ks.inf,kscaptur.inf,wdmaudio.inf,bda.inf
+Needs=KS.Registration,KSCAPTUR.Registration.NT,WDMAUDIO.Registration,BDA.Registration,bda.Installation.NT
+AddReg=CX23885_SKYTV.AddReg,CX23885_SKYTVXBAR.AddReg,CX23885_SKYTVTUNER.AddReg,CX23885_SKYTVTS.AddReg
+CopyFiles=CX23885.CopyDrivers
+
+[DestinationDirs]
+CX23885.CopyDrivers=10,system32\drivers
+
+[CX23885.CopyDrivers]
+skytvhdred.sys
+; Merlin Rev. C audio firmware
+skytvhdred.rom
+
+[CX23885_SKYTV.AddReg]
+HKR,,DevLoader,,*ntkern
+HKR,,NTMPDriver,,skytvhdred.sys
+HKR,,OkToHibernate,3,01
+; Disable driver page out
+HKR,,PageOutWhenUnopened,3,0
+;HKR,,PageOutWhenUnopened,3,01
+HKR,,DontSuspendIfStreamsAreRunning,3,01
+HKLM,%MediaCategories%\%GUID.PINNAME_ANALOG_AUDIO_IN%,Name,,%Pin.p2AnalogAudioIn%
+HKLM,%MediaCategories%\%GUID.PINNAME_AUDIO_OUT%,Name,,%PinName.AnalogAudioOut%
+;Copy protection method enforced by driver
+HKR,"DriverData","CpMethod",0x00010001, 0xFE, 0x00, 0x00, 0x00
+
+HKLM,%MediaInterfaces%\{0A7AF963-6805-4f99-B284-29B680975542},,,"Copy Protect Notification Filter"
+HKLM,%MediaInterfaces%\{0A7AF963-6805-4f99-B284-29B680975542},IID,1,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00
+
+;Wave in audio device registration
+HKR,Drivers,SubClasses,,"wave"
+HKR,Drivers\wave\wdmaud.drv, Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%AudioFilterFriendlyName%
+
+; these registry keys for 3D comb filter enable
+; use3DComb entry allows the use of the 3D Comb feature, currently connected to the color enable
+; property of the capture filter
+HKR,"DriverData","Use3DComb",0x00010001, 0x00,0x00,0x00,0x00
+
+; this entry sets the initial state of the 3D comb enable when use3DComb is specified
+HKR,"DriverData","Enable3DComb",0x00010001, 0x00,0x00,0x00,0x00
+
+; copy protection
+; 0x03	flash
+; 0x04  black
+; 0xfe	none
+; 0xff	none
+HKR,"DriverData","CpMethod",0x00010001, 0xfe,0x00,0x00,0x00
+
+HKR,"DriverData","TunerModel",0x00010001, 0x03,0x00,0x00,0x00
+
+;Enable TS capture and BDA filter registration
+HKR,"DriverData","Enable_BDA",0x00010001, 0x01, 0x00, 0x00, 0x00
+HKR,"DriverData","BDA_Demod_Tuner_type",0x00010001, 0x06, 0x00, 0x00, 0x00
+
+; these registry keys for TS filter
+; DebugTS entry forces creation of TS capture filter without a demod
+;HKR,"DriverData","DebugTS",0x00010001, 0x01,0x00,0x00,0x00
+; Next line enables the software TS packetizer
+;HKR,"DriverData","dwIsTSStream",0x00010001,0x01,0x00,0x00,0x00
+
+
+;BoardType SKYTV_HYBRIDGE = 0x11
+HKR,"DriverData","BoardType",0x00010001, 0x11, 0x00, 0x00, 0x00
+
+;-------------------------------------------------------------------
+; Crossbar AddReg sections
+;
+;---Crossbar registry values---
+;
+; Note: For each pin on the crossbar, specify the following:
+; (1) Pin type 
+; (1) Pin type 
+;     0 - TunerIn
+;     1 - Composite 1
+;     2 - SVideo 1
+;     3 - Component
+;     4 - Composite 2
+;     5 - SVideo 2
+;     6 - Audio from Tuner
+;     7 - Audio from Line In
+;     8 - Audio from Line In 2
+; (2) InputMux (optional) - input mux to use for the selected pin
+;     in 0xAA, 0xBB, 0xCC, 0x00 format
+;     where AA is the input mux for Composite/S-Video Luma/Component Luma
+;           BB is the input mux for Tuner Audio/S-Video Chroma/Component YPr
+;           CC is the input mux for Component YPb
+; (3) InputChannel (optional, but required if InputMux present) - Input channel to use for mux 
+;     in 0xAA, 0xBB, 0xCC, 0xDD format
+;     where AA is the input channel for Composite/S-Video Luma/Component Luma
+;           BB is the input channel for Tuner Audio/S-Video Chroma/Component YPr
+;           CC is the input channel for Component YPb 
+;           DD = 1 if dual ADC2 mode required, zero if single mode
+; (4) RelatedPinIndex 
+
+;-------------------------------------------------------------------
+
+[CX23885_SKYTVXBAR.AddReg]
+
+;---Crossbar registry values---
+
+;Pin 0 - Tuner In
+; Input MUX       : VIN3 for video, VIN5 for audio
+; Input Channel   : Ch1 for video,  Ch2  for audio
+; Related PinIndex: Tuner Audio - Pin4
+HKR,"DriverData\XBarPin0","PinType",0x00010001, 0x00,0x00,0x00,0x00
+HKR,"DriverData\XBarPin0","InputMux",0x00010001, 0x03,0x05,0x00,0x00
+HKR,"DriverData\XBarPin0","InputChannel",0x00010001, 0x01,0x02,0x00,0x00
+HKR,"DriverData\XBarPin0","RelatedPinIndex",0x00010001, 0x04,0x00,0x00,0x00
+
+;Pin 1 - Composite 
+; Input Mux       : VIN8 for Composite
+; Input Channel   : Ch1 for Composite
+; Related PinIndex: Audio Line In 1 - Pin5
+HKR,"DriverData\XBarPin1","PinType",0x00010001, 0x01,0x00,0x00,0x00
+HKR,"DriverData\XBarPin1","InputMux",0x00010001, 0x08,0x00,0x00,0x00
+HKR,"DriverData\XBarPin1","InputChannel",0x00010001, 0x01,0x00,0x00,0x00
+HKR,"DriverData\XBarPin1","RelatedPinIndex",0x00010001, 0x06,0x00,0x00,0x00
+
+;Pin 2 - S-Video
+; Input Mux       : VIN2 for Luma, VIN6 for Chroma
+; Input Channel   : Ch1 for  Lume, Ch2  for Chroma
+; Related PinIndex: Audio Line In 1 - Pin5
+HKR,"DriverData\XBarPin2","PinType",0x00010001, 0x02,0x00,0x00,0x00
+HKR,"DriverData\XBarPin2","InputMux",0x00010001, 0x02,0x06,0x00,0x00
+HKR,"DriverData\XBarPin2","InputChannel",0x00010001, 0x01,0x02,0x00,0x00
+HKR,"DriverData\XBarPin2","RelatedPinIndex",0x00010001, 0x06,0x00,0x00,0x00
+
+;Pin 3 - Component
+; Input Mux       : VIN1 for Luma, VIN4 for YPb, VIN7 for YPr
+; Input Channel   : Ch1 for  Lume, Ch2  for YPb, Ch3  for YPr, Dual ADC
+; Related PinIndex: Audio Line In 1 - Pin5
+HKR,"DriverData\XBarPin3","PinType",0x00010001, 0x03,0x00,0x00,0x00
+HKR,"DriverData\XBarPin3","InputMux",0x00010001, 0x01,0x04,0x07,0x00
+HKR,"DriverData\XBarPin3","InputChannel",0x00010001, 0x01,0x02,0x03,0x01
+HKR,"DriverData\XBarPin3","RelatedPinIndex",0x00010001, 0x06,0x00,0x00,0x00
+
+;Pin 4 - Tuner Audio
+HKR,"DriverData\XBarPin4","PinType",0x00010001, 0x06,0x00,0x00,0x00
+HKR,"DriverData\XBarPin4","RelatedPinIndex",0x00010001, 0x00,0x00,0x00,0x00
+
+;Pin 5 - Audio Line in 
+HKR,"DriverData\XBarPin5","PinType",0x00010001, 0x08,0x00,0x00,0x00
+HKR,"DriverData\XBarPin5","RelatedPinIndex",0x00010001, 0x00,0x00,0x00,0x00
+
+;Pin 6 - Audio Line in 
+HKR,"DriverData\XBarPin6","PinType",0x00010001, 0x07,0x00,0x00,0x00
+HKR,"DriverData\XBarPin6","RelatedPinIndex",0x00010001, 0x01,0x00,0x00,0x00
+
+;Composite input is the default
+HKR,"DriverData","VideoInputPin",0x00010001, 0x00,0x00,0x00,0x00
+HKR,"DriverData","ForceAudioWithVideoPin",0x00010001, 0x00,0x00,0x00,0x00
+
+;-------------------------------------------------------------------
+; Tuner AddReg sections
+;-------------------------------------------------------------------
+
+[CX23885_SKYTVTUNER.AddReg]
+HKR,"DriverData","VideoStandard",0x00010001, 0x01,0x00,0x00,0x00
+HKR,"DriverData","TunerCountryCode",0x00010001, 0x52,0x00,0x00,0x00
+HKR,"DriverData","TunerUsePllTuningStrategy",0x00010001, 0x01,0x00,0x00,0x00
+HKR,"DriverData","TunerType",0x00010001, 0x25, 0x00, 0x00, 0x00
+HKR,"DriverData","TunerI2CAddress",0x00010001, 0xC2, 0x00, 0x00, 0x00
+HKR,"DriverData","Tuner2IFAddress",0x00010001, 0x86, 0x00, 0x00, 0x00
+HKR,"DriverData","DemodI2CAddress",0x00010001, 0x1C, 0x00, 0x00, 0x00
+HKR,"DriverData","ResetGPIO",0x00010001, 0x07, 0x00, 0x00, 0x00
+HKR,"DriverData","VddSWGPIO",0x00010001, 0x11, 0x00, 0x00, 0x00
+
+;-------------------------------------------------------------------
+; AddReg sections for TS filter
+;-------------------------------------------------------------------
+
+[CX23885_SKYTVTS.AddReg]
+HKLM,%MediaCategories%\%TSPinID%,Display,1, 00,00,00,00
+HKLM,%MediaCategories%\%TSPinID%,Name,,%TSPinName%
+
+;
+; Interfaces installation
+;
+[CX23885.Interfaces]
+Needs=VID.Interfaces
+
+[VID.Interfaces]
+AddInterface={65e8773d-8f56-11d0-a3b9-00a0c9223196},%KsNameFilter%,Capture_Interface,
+AddInterface={a799a802-a46d-11d0-a18c-00a02401dcd4},%TVAudioReferenceGuid%,TvAudio_Interface,
+AddInterface={a799a801-a46d-11d0-a18c-00a02401dcd4},%CrossbarReferenceGUID%,Crossbar_Interface,
+AddInterface={a799a800-a46d-11d0-a18c-00a02401dcd4},%TunerReferenceGuid%,Tuner_Interface,
+AddInterface={6994AD04-93EF-11D0-A3CC-00A0C9223196},%AudioReferenceGuid%,AUD_Interface,
+AddInterface={71985F48-1CA1-11d3-9CC8-00C04F7971E0},%BDATuneReferenceGuid%,BDATUNE_Interface,
+AddInterface={FD0A5AF4-B41D-11d2-9C95-00C04F7971E0},%TSReferenceGuid%,TS_Interface,
+
+[Tuner_Interface]
+AddReg=Tuner_Interface.AddReg
+
+[TvAudio_Interface]
+AddReg=TvAudio_Interface.AddReg
+
+[Crossbar_Interface]
+AddReg=Crossbar_Interface.AddReg
+
+[Capture_Interface]
+AddReg=Capture_Interface.AddReg
+
+[TS_Interface]
+AddReg=TS_Interface.AddReg
+
+[BDATUNE_Interface]
+AddReg=BDATUNE_Interface.AddReg
+
+[AUD_Interface]
+AddReg=AUD_Interface.AddReg
+
+[Tuner_Interface.AddReg]
+HKR,,CLSID,,%Tuner.CLSID%
+HKR,,FriendlyName,,%TunerFilterFriendlyName%
+
+[TvAudio_Interface.AddReg]
+HKR,,CLSID,,%TvAudio.CLSID%
+HKR,,FriendlyName,,%TVAudioFilterFriendlyName%
+
+[Crossbar_Interface.AddReg]
+HKR,,CLSID,,%Crossbar.CLSID%
+HKR,,FriendlyName,,%CrossbarFilterFriendlyName%
+
+[Capture_Interface.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%CaptureFilterFriendlyName%
+
+[AUD_Interface.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%AudioFilterFriendlyName%
+
+[BDATUNE_Interface.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%BDATunerFilterFriendlyName%
+
+[TS_Interface.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%TSCaptureFilterFriendlyName%
+
+;
+; Services installation
+;
+[CX23885.Services]
+AddService = %CaptureService%,2,Capture.ServiceInstall
+
+
+[Capture.ServiceInstall]
+DisplayName   = %CX23885_SKYTV.ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %10%\system32\drivers\skytvhdred.sys
+
+;---------------------------------------------------------------
+;                S t r i n g s
+;---------------------------------------------------------------
+[Strings]
+SKYDIGITAL="SKYDIGITAL"
+SKYTV_DRIVER_DISK="SKYTV HD Red Driver Disk"
+CX23885_SKYTV.DeviceDesc="SKYTV HD Red Video Capture"
+CX23885_SKYTV.ServiceDesc="SKYTV HD Red AVStream Capture"
+KsNameFilter="{9B365890-165F-11D0-A195-0020AFD156E4}"
+TVAudioReferenceGuid="{991182D5-71A2-4b5c-9817-F551FBBC8232}"
+CrossbarReferenceGUID="{77F656DA-696D-407c-BA1C-50E4457C12E8}"
+TunerReferenceGuid="{5618011C-A4DA-455b-A448-EC2AF3DCCB02}"
+AudioReferenceGuid="{AB766B70-AFB3-4461-A4DE-22E9C516B7FE}"
+BDATuneReferenceGuid="{E01E1072-3DF3-4c23-B99F-6A27A7CC7CD2}"
+TSReferenceGuid="{5ea9c066-1dfe-41c5-a2de-bf766e83c98e}"
+CaptureService="{64263590-62AF-4d0c-A0ED-E5A19F22A300}"
+
+CaptureFilterFriendlyName="SKYTV HD Red Video"
+TVAudioFilterFriendlyName="SKYTV HD Red TvAudio"
+CrossbarFilterFriendlyName="SKYTV HD Red Crossbar"
+TunerFilterFriendlyName="SKYTV HD Red Tuner"
+AudioFilterFriendlyName="SKYTV HD Red Audio"
+BDATunerFilterFriendlyName="SKYTV HD Red Tuner/Demodulator"
+TSCaptureFilterFriendlyName="SKYTV HD Red Stream"
+
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+TvAudio.CLSID="{71F96462-78F3-11d0-A18C-00A0C9118956}"
+Crossbar.CLSID="{71F96460-78F3-11d0-A18C-00A0C9118956}"
+Tuner.CLSID="{266EEE40-6C63-11cf-8A03-00AA006ECB65}"
+
+MediaCategories="SYSTEM\CurrentControlSet\Control\MediaCategories"
+MediaInterfaces="System\CurrentControlSet\Control\MediaInterfaces"
+
+TSPinID="{5237C937-0A21-4f7e-B338-DE0D0793D03F}"
+GUID.PINNAME_ANALOG_AUDIO_IN="{04394D28-52A7-4c46-AED0-65D62CC64DA6}"
+GUID.PINNAME_AUDIO_OUT="{9DA02733-7910-40f2-95DD-0441676C9A9B}"
+
+TSPinName="TS Out"
+Pin.p2AnalogAudioIn="Analog Audio In"
+PinName.AnalogAudioOut="Audio Out"
+
